@@ -20,15 +20,19 @@ import com.kayloh20.kyliemail.data.db.MailDatabase
 import com.kayloh20.kyliemail.data.db.MessageEntity
 import com.kayloh20.kyliemail.data.filing.FolderSuggestion
 import com.kayloh20.kyliemail.data.mail.FolderRole
+import com.kayloh20.kyliemail.data.mail.htmlToPlainText
 import com.kayloh20.kyliemail.data.sync.UserAction
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 class MailNotifier(
     private val context: Context,
     private val db: MailDatabase,
     /** A confident smart filing suggestion for a message, if any. */
     private val suggest: suspend (messageId: Long) -> FolderSuggestion?,
+    /** Fetches the text of mail about to be announced, for its preview and any sign-in code. */
+    private val loadText: suspend (messageIds: List<Long>) -> Unit = {},
 ) {
     private val manager = NotificationManagerCompat.from(context)
     private val prefs = context.getSharedPreferences("notifications", Context.MODE_PRIVATE)
@@ -57,9 +61,13 @@ class MailNotifier(
         saveBaseline(plan.newBaseline)
 
         if (canPost() && plan.notifyUids.isNotEmpty()) {
-            val byUid = unread.associateBy { it.uid }
+            val announced = plan.notifyUids.take(MAX_INDIVIDUAL).mapNotNull(unread.associateBy { it.uid }::get)
+            // Sync only fetched headers. A moment for the text gives a preview and any sign-in code;
+            // on a slow network the notification goes out without them rather than waiting.
+            withTimeoutOrNull(TEXT_WAIT_MS) { runCatching { loadText(announced.map { it.id }) } }
+            val fresh = db.messages().getByIds(announced.map { it.id }).associateBy { it.id }
             val canArchive = db.folders().getByRole(FolderRole.ARCHIVE) != null
-            plan.notifyUids.take(MAX_INDIVIDUAL).mapNotNull(byUid::get).forEach { message ->
+            announced.map { fresh[it.id] ?: it }.forEach { message ->
                 post(message, canArchive, runCatching { suggest(message.id) }.getOrNull())
             }
         }
@@ -115,6 +123,7 @@ class MailNotifier(
     private fun post(message: MessageEntity, canArchive: Boolean, suggestion: FolderSuggestion?) {
         val sender = message.fromName.ifBlank { message.fromAddress.ifBlank { "Unknown sender" } }
         val subject = message.subject.ifBlank { "(no subject)" }
+        val code = OtpDetector.find(message.subject, message.bodyText ?: message.bodyHtml?.let(::htmlToPlainText) ?: message.preview)
         val builder = NotificationCompat.Builder(context, CHANNEL_MAIL)
             .setSmallIcon(R.drawable.ic_stat_mail)
             .setContentTitle(sender)
@@ -131,8 +140,23 @@ class MailNotifier(
             .setGroup(GROUP)
             .setAutoCancel(true)
             .setContentIntent(openIntent(message.id))
-        // Android shows three actions; a confident filing suggestion takes the place of Mark as read.
-        if (suggestion != null) {
+        if (code != null) {
+            // On a lock screen that hides private content, show who it's from but not the code.
+            builder.setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(
+                    NotificationCompat.Builder(context, CHANNEL_MAIL)
+                        .setSmallIcon(R.drawable.ic_stat_mail)
+                        .setContentTitle(sender)
+                        .setContentText("Sign-in code")
+                        .setColor(ACCENT)
+                        .build(),
+                )
+        }
+        // Android shows three actions. A sign-in code comes first (copying it also marks the email
+        // read); otherwise a confident filing suggestion takes the place of Mark as read.
+        if (code != null) {
+            builder.addAction(0, "Copy $code", copyCodeIntent(message.id, code))
+        } else if (suggestion != null) {
             builder.addAction(0, "File to ${suggestion.displayName}", actionIntent(message.id, UserAction.MOVE, suggestion.folderId))
         } else {
             builder.addAction(0, "Mark as read", actionIntent(message.id, UserAction.MARK_READ))
@@ -202,6 +226,20 @@ class MailNotifier(
         )
     }
 
+    private fun copyCodeIntent(messageId: Long, code: String): PendingIntent {
+        val intent = Intent(context, NotificationActionReceiver::class.java)
+            .setAction(NotificationActionReceiver.ACTION_COPY_CODE)
+            .putExtra(NotificationActionReceiver.EXTRA_MESSAGE_ID, messageId)
+            .putExtra(NotificationActionReceiver.EXTRA_CODE, code)
+        return PendingIntent.getBroadcast(
+            context,
+            // Past every UserAction's slot in actionIntent's numbering.
+            (messageId * 8 + 7).toInt(),
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+    }
+
     private fun loadBaseline(): NotificationPlanner.Baseline? {
         if (!prefs.contains(KEY_VALIDITY)) return null
         return NotificationPlanner.Baseline(prefs.getLong(KEY_VALIDITY, 0), prefs.getLong(KEY_HIGHEST, 0))
@@ -228,6 +266,7 @@ class MailNotifier(
         private const val TAG_PREFIX = "message:"
         private const val GROUP = "inbox"
         private const val MAX_INDIVIDUAL = 5
+        private const val TEXT_WAIT_MS = 4_000L
         private const val ACTION_PREFIX = "com.kayloh20.kyliemail.notification."
         private const val KEY_VALIDITY = "inbox_uid_validity"
         private const val KEY_HIGHEST = "inbox_highest_uid"
