@@ -182,6 +182,115 @@ class BodyParserTest {
         assertEquals(listOf("notes.txt"), body.attachments.map { it.filename })
     }
 
+    @Test fun aLonePhotoIsShown() {
+        val body = parse(
+            """
+            Subject: Look
+            MIME-Version: 1.0
+            Content-Type: image/png; name="photo.png"
+            Content-Transfer-Encoding: base64
+
+            iVBORw0KGgoAAAANSUhEUg==
+            """,
+        )
+        assertTrue("shown, not just named: ${body.html}", body.html!!.contains("cid:kylie-part-1"))
+        assertEquals(listOf("kylie-part-1"), body.inlineImages.map { it.contentId })
+        assertTrue(body.attachments.single().inBody)
+    }
+
+    @Test fun photosAttachedWithNoTextAreShown() {
+        val body = parse(
+            """
+            Subject: Pics from the game
+            MIME-Version: 1.0
+            Content-Type: multipart/mixed; boundary="M"
+
+            --M
+            Content-Type: text/plain
+
+
+            --M
+            Content-Type: image/jpeg; name="one.jpg"
+            Content-Disposition: attachment; filename="one.jpg"
+            Content-Transfer-Encoding: base64
+
+            /9j/4AAQSkZJRg==
+            --M
+            Content-Type: image/heic; name="two.heic"
+            Content-Disposition: attachment; filename="two.heic"
+            Content-Transfer-Encoding: base64
+
+            AAAAGGZ0eXBoZWlj
+            --M--
+            """,
+        )
+        val html = body.html!!
+        assertTrue(html.contains("cid:kylie-part-2"))
+        assertFalse("browsers can't draw HEIC", html.contains("kylie-part-3"))
+        assertEquals(listOf("kylie-part-2"), body.inlineImages.map { it.contentId })
+        assertEquals(listOf(true, false), body.attachments.map { it.inBody })
+        assertNull(body.text)
+    }
+
+    @Test fun gmailPhotoWithAnEmptyLineIsShown() {
+        val body = parse(
+            """
+            Subject: Fwd
+            MIME-Version: 1.0
+            Content-Type: multipart/mixed; boundary="M"
+
+            --M
+            Content-Type: multipart/alternative; boundary="ALT"
+
+            --ALT
+            Content-Type: text/plain; charset=UTF-8
+
+
+            --ALT
+            Content-Type: text/html; charset=UTF-8
+
+            <div dir="ltr"><br></div>
+            --ALT--
+            --M
+            Content-Type: image/png; name="screenshot.png"
+            Content-Disposition: attachment; filename="screenshot.png"
+            Content-ID: <f_abc123>
+            Content-Transfer-Encoding: base64
+
+            iVBORw0KGgoAAAANSUhEUg==
+            --M--
+            """,
+        )
+        assertTrue(body.html!!.contains("cid:kylie-part-2"))
+        assertTrue(body.attachments.single().inBody)
+    }
+
+    @Test fun attachedPhotosStayInTheListWhenThereIsSomethingToRead() {
+        val withText = """
+            Subject: Pics
+            MIME-Version: 1.0
+            Content-Type: multipart/mixed; boundary="M"
+
+            --M
+            Content-Type: text/html
+
+            %s
+            --M
+            Content-Type: image/png; name="photo.png"
+            Content-Disposition: attachment; filename="photo.png"
+            Content-Transfer-Encoding: base64
+
+            iVBORw0KGgoAAAANSUhEUg==
+            --M--
+            """
+        for (content in listOf("<p>Pics attached!</p>", """<img src="https://example.com/banner.png">""")) {
+            val body = parse(withText.format(content))
+            assertFalse(content, body.html!!.contains("kylie-part-2"))
+            assertTrue(body.inlineImages.isEmpty())
+            assertFalse(body.attachments.single().inBody)
+        }
+    }
+
     @Test fun sizes() {
         assertEquals("900 B", BodyParser.formatSize(900))
         assertEquals("12 KB", BodyParser.formatSize(12_000))
