@@ -360,6 +360,24 @@ class SyncEngine(
         }
     }
 
+    /**
+     * Downloads just the text of new mail about to be announced, so its notification can show a
+     * preview and offer to copy a sign-in code. Skips mail whose text is already here.
+     */
+    suspend fun loadTextForNotifications(messageIds: List<Long>): SyncOutcome = withContext(Dispatchers.IO) {
+        if (credentials.account.value == null) return@withContext SyncOutcome.NotSignedIn
+        val missing = messageDao.getByIds(messageIds).filter { !it.bodyLoaded && !it.textIndexed }
+        if (missing.isEmpty()) return@withContext SyncOutcome.Success
+        runCatchingMail {
+            withConnection { store ->
+                for ((folderId, messages) in missing.groupBy { it.folderId }) {
+                    val folder = folderDao.getById(folderId) ?: continue
+                    downloadSearchText(store, folder, messages)
+                }
+            }
+        }
+    }
+
     /** Downloads just the text of [messages] for search: never attachments, and never marks them read. */
     private suspend fun downloadSearchText(store: IMAPStore, folder: FolderEntity, messages: List<MessageEntity>) {
         val remote = store.getFolder(folder.fullName) as IMAPFolder

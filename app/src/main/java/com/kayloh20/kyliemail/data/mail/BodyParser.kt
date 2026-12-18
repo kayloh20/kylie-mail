@@ -40,6 +40,9 @@ object BodyParser {
     /** Positioned images larger than this show as a file card instead of being embedded. */
     private const val MAX_EMBED_BYTES = 10L * 1024 * 1024
 
+    /** Attached images a browser can draw (iPhone HEIC photos, say, can't), so they can be shown in place. */
+    private val drawable = setOf("image/jpeg", "image/jpg", "image/pjpeg", "image/png", "image/gif", "image/webp", "image/bmp")
+
     private sealed interface Segment {
         data class Html(val html: String) : Segment
         data class Text(val text: String) : Segment
@@ -52,6 +55,8 @@ object BodyParser {
         val segments = mutableListOf<Segment>()
         val attachments = mutableListOf<AttachmentInfo>()
         val images = mutableListOf<InlinePart>()
+        /** Images sent as attachments rather than in the text, by their place in [attachments]. */
+        val attachedImages = mutableListOf<Pair<Part, Int>>()
 
         fun text(part: Part): String? = if (part in texts) texts[part] else readText(part).also { texts[part] = it }
     }
@@ -61,13 +66,14 @@ object BodyParser {
         val rich = Walk(preferHtml = true, texts).also { walk(root, "", it, inBody = true) }
         val plain = Walk(preferHtml = false, texts).also { walk(root, "", it, inBody = true, collectFiles = false) }
 
-        val hasHtml = rich.segments.any { it is Segment.Html }
-        val onlyText = rich.segments.all { it is Segment.Text }
+        // Photos sent with no text at all: show them, rather than an empty message.
+        if (rich.segments.all(::looksEmpty)) showAttachedImages(rich)
+
         val html = when {
             rich.segments.isEmpty() -> null
-            onlyText && rich.segments.size == 1 -> null
-            hasHtml || rich.segments.size > 1 -> compose(rich.segments)
-            else -> null
+            rich.segments.singleOrNull() is Segment.Text -> null
+            // Anything else needs HTML to show, even a lone photo.
+            else -> compose(rich.segments)
         }
         val text = plain.segments.mapNotNull {
             when (it) {
@@ -142,7 +148,10 @@ object BodyParser {
                 val shownInBody = inBody && !isAttachment
                 val attachment = info(part, path, type, filename, shownInBody)
                 w.attachments += attachment
-                if (!shownInBody) return
+                if (!shownInBody) {
+                    if (type in drawable) w.attachedImages += part to w.attachments.lastIndex
+                    return
+                }
                 if (type.startsWith("image/") && attachment.size <= MAX_EMBED_BYTES) {
                     val key = contentId(part) ?: "kylie-part-${attachment.path}"
                     val bytes = readBytes(part, MAX_EMBED_BYTES)
@@ -154,6 +163,32 @@ object BodyParser {
                 }
                 w.segments += Segment.Card(attachment)
             }
+        }
+    }
+
+    /**
+     * Nothing to see: blank text, or HTML with no words and no pictures, like the empty
+     * `<div dir="ltr"><br></div>` Gmail sends along with a photo.
+     */
+    private fun looksEmpty(segment: Segment): Boolean = when (segment) {
+        is Segment.Text -> segment.text.isBlank()
+        is Segment.Html -> styleBlock.replace(bodyOf(segment.html), "").let { body ->
+            htmlToPlainText(body).isBlank() && !visible.containsMatchIn(body)
+        }
+        is Segment.Image, is Segment.Card -> false
+    }
+
+    /** Shows attached photos in the message itself, for mail that is nothing but photos. */
+    private fun showAttachedImages(w: Walk) {
+        for ((part, index) in w.attachedImages) {
+            val attachment = w.attachments[index]
+            if (attachment.size > MAX_EMBED_BYTES) continue
+            val bytes = readBytes(part, MAX_EMBED_BYTES) ?: continue
+            // By position, not Content-ID: an attachment's ID is whatever the sender wrote.
+            val key = "kylie-part-${attachment.path}"
+            w.images += InlinePart(key, attachment.mimeType, bytes)
+            w.segments += Segment.Image(key)
+            w.attachments[index] = attachment.copy(inBody = true)
         }
     }
 
@@ -182,6 +217,8 @@ object BodyParser {
             "<span style=\"opacity:.6\">· ${formatSize(attachment.size)}</span></a></div>"
 
     private val styleBlock = Regex("(?is)<style\\b.*?</style>")
+    /** Pictures, video and background images: HTML that shows something without any words. */
+    private val visible = Regex("(?i)<(img|svg|picture|video|object|embed|iframe)\\b|\\bbackground\\s*=|url\\s*\\(")
     private val bodyContent = Regex("(?is)<body\\b[^>]*>(.*)</body>")
     private val documentWrapper = Regex("(?is)</?(html|head|body)\\b[^>]*>|<head\\b.*?</head>|<!doctype[^>]*>")
 

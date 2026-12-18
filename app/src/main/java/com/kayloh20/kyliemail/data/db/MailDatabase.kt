@@ -11,7 +11,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [FolderEntity::class, MessageEntity::class, PendingAction::class, FilingExampleEntity::class, TrainedFolder::class, DraftEntity::class, AttachmentEntity::class, DraftAttachmentEntity::class, MessageSearchEntity::class],
-    version = 9,
+    version = 10,
     exportSchema = true,
     autoMigrations = [AutoMigration(from = 2, to = 3), AutoMigration(from = 3, to = 4), AutoMigration(from = 4, to = 5), AutoMigration(from = 5, to = 6),
         AutoMigration(from = 6, to = 7, spec = MailDatabase.ReloadBodies::class),
@@ -45,7 +45,7 @@ abstract class MailDatabase : RoomDatabase() {
     companion object {
         fun create(context: Context): MailDatabase =
             Room.databaseBuilder(context, MailDatabase::class.java, "mail.db")
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_9_10)
                 .addCallback(searchTriggers)
                 .build()
 
@@ -60,6 +60,19 @@ abstract class MailDatabase : RoomDatabase() {
         private val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("UPDATE messages SET bodyLoaded = 0, bodyText = NULL, bodyHtml = NULL")
+            }
+        }
+
+        /**
+         * Photos sent with no text used to open as an empty message. Read those again so the photos
+         * show; the text stays meanwhile, so search still finds them.
+         */
+        private val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "UPDATE messages SET bodyLoaded = 0 " +
+                        "WHERE bodyLoaded = 1 AND hasAttachments = 1 AND (bodyHtml IS NULL OR bodyText IS NULL)",
+                )
             }
         }
     }

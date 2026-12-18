@@ -37,7 +37,12 @@ class AppContainer(context: Context) {
     val inlineImages = InlineImageStore(context.filesDir)
     val imageTrust = ImageTrust(context)
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    val notifier: MailNotifier = MailNotifier(context, database) { messageId -> filingSuggestionFor(messageId) }
+    val notifier: MailNotifier = MailNotifier(
+        context,
+        database,
+        suggest = { messageId -> filingSuggestionFor(messageId) },
+        loadText = { messageIds -> syncEngine.loadTextForNotifications(messageIds) },
+    )
     val syncEngine = SyncEngine(database, credentials, connector, inlineImages).apply {
         inboxListener = notifier::onInboxSynced
     }
