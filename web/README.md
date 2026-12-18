@@ -61,11 +61,14 @@ one in Settings → Appearance; that choice is kept in the browser.
 - **Attachments always download**, never open on the site, so an HTML or SVG attachment can't run
   inside Kylie Mail.
 - **Mail comes live from iCloud** over the session's own connections, which close when the
-  session ends: one for what you click, and one for work in the background (refreshing folder
-  counts, smart filing's learning, sending changes once undo has passed), so opening a message
-  never waits behind it. Message parts download in 4 MB pieces rather than the mail library's
-  16 KB, so a message with photos takes a handful of round trips to iCloud instead of hundreds. The only things about your mail kept on the server's disk are sealed with your
-  account key: the folder list, smart filing's memory and the senders you load images from.
+  session ends: one for what you click and for moves and deletes, and one for work in the
+  background (listing every folder, smart filing's learning, gathering contacts), so opening a
+  message never waits behind it. Moves and deletes share the lists' connection, and lists leave
+  out what was moved or deleted for 10 minutes after, as the app does: iCloud can take a moment
+  to show one connection's changes to another, and filed mail mustn't come back meanwhile.
+  Message parts download in 4 MB pieces rather than the mail library's 16 KB, so a message with
+  photos takes a handful of round trips to iCloud instead of hundreds. The only things about your
+  mail kept on the server's disk are sealed with your account key: the folder list, smart filing's memory and the senders you load images from.
 
 ## Acting on mail
 

@@ -271,6 +271,21 @@ class MailFlowTest {
     }
 
     @Test
+    fun filedMessagesStayGoneWhileICloudCatchesUp() = server(undoMs = 200) {
+        val inbox = inbox()
+        // iCloud says yes, but the list still shows the messages for a while, as iCloud can.
+        val sent = java.util.concurrent.atomic.AtomicInteger()
+        services.sessions.get(token, touch = false)!!.mail!!.removeInICloud = { _, _, _, _ -> sent.incrementAndGet() }
+        val filed = inbox.messages.filter { it.subject != "Dinner Sunday?" }
+        remove(inbox, filed.map { it.uid }, "move", "Receipts").read(Removal.serializer())
+        eventually("it was sent") { sent.get() == 1 }
+
+        val after = inbox()
+        assertEquals(listOf("Dinner Sunday?"), after.messages.map { it.subject })
+        assertEquals(1, after.total)
+    }
+
+    @Test
     fun movingAndDeletingForGood() = server {
         val inbox = inbox()
         val mom = inbox.messages.first { it.subject == "Dinner Sunday?" }

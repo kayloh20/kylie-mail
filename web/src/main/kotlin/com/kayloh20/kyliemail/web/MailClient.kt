@@ -154,9 +154,11 @@ class MailClient(
     private val connector = ImapConnector(server, fetchSizeBytes)
     /**
      * Two connections to iCloud, each doing one thing at a time: one for what you're waiting on
-     * (opening a message, a list, marking read), one for housekeeping (refreshing every folder's
-     * counts, smart filing catching up, gathering contacts, sending delayed deletes and copies to
-     * Sent), so housekeeping never makes you wait.
+     * (opening a message, a list, marking read) and for changing what lists show (moves and
+     * deletes, and the counts after them), one for housekeeping (listing every folder, smart
+     * filing catching up, gathering contacts, copies to Sent), so housekeeping never makes you
+     * wait. Changes and lists share a connection because iCloud can take a moment to show one
+     * connection's changes to another.
      */
     private class Line {
         val lock = Mutex()
@@ -179,8 +181,56 @@ class MailClient(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pending = LinkedHashMap<String, PendingRemoval>()
 
-    /** For tests: runs just before a removal reaches iCloud, to hold it there. */
+    /**
+     * Messages iCloud has moved or deleted for us lately. Lists keep leaving them out for a while,
+     * because a connection to iCloud can still list them for a moment after another one changed
+     * them (the app does the same: it never brings back mail it removed). Safe, because a folder
+     * never reuses a UID: a message moved back gets a new one and shows as usual.
+     */
+    private class Gone(val folder: String, val validity: Long, val uids: Set<Long>, val until: Long)
+    private val gone = ArrayDeque<Gone>()
+
+    /** Messages lists should leave out of [folderId]: on their way out, or recently gone. */
+    private fun leaving(folderId: String, validity: Long): Leaving = synchronized(pending) {
+        val now = System.currentTimeMillis()
+        while (gone.firstOrNull()?.let { it.until < now } == true) gone.removeFirst()
+        Leaving(
+            waiting = pending.values.filter { it.folder == folderId && it.validity == validity }.flatMap { it.uids }.toSet(),
+            gone = gone.filter { it.folder == folderId && it.validity == validity }.flatMap { it.uids }.toSet(),
+        )
+    }
+
+    private class Leaving(val waiting: Set<Long>, val gone: Set<Long>) {
+        operator fun contains(uid: Long) = uid in waiting || uid in gone
+    }
+
+    private fun rememberGone(folder: String, validity: Long, uids: Set<Long>) = synchronized(pending) {
+        gone.addLast(Gone(folder, validity, uids, System.currentTimeMillis() + GONE_MS))
+    }
+
+    /** For tests: runs just before a removal is sent to iCloud, to hold it there. */
     internal var beforeSending: () -> Unit = {}
+
+    /** Moves or deletes [messages] in iCloud. Tests swap it to act like an iCloud that's behind. */
+    internal var removeInICloud: (IMAPStore, IMAPFolder, Array<Message>, String?) -> Unit = { store, f, messages, target ->
+        if (target != null) {
+            val destination = store.getFolder(target)
+            if (store.hasCapability("MOVE")) {
+                f.moveMessages(messages, destination)
+            } else {
+                f.copyMessages(messages, destination)
+                expungeForGood(store, f, messages)
+            }
+        } else {
+            expungeForGood(store, f, messages)
+        }
+    }
+
+    private fun expungeForGood(store: IMAPStore, f: IMAPFolder, messages: Array<Message>) {
+        f.setFlags(messages, Flags(Flags.Flag.DELETED), true)
+        // Without UIDPLUS, expunging can only clear every deleted message in the folder.
+        if (store.hasCapability("UIDPLUS")) f.expunge(messages) else f.expunge()
+    }
     private val opened = object : LinkedHashMap<String, OpenedMessage>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, OpenedMessage>) = size > 20
     }
@@ -242,7 +292,7 @@ class MailClient(
     }
 
     /** Freshens these folders' remembered counts, as when IDLE reports a change in one. */
-    suspend fun refreshFolderCounts(folderIds: Collection<String>) = run(background) { store -> refreshCounts(store, folderIds) }
+    suspend fun refreshFolderCounts(folderIds: Collection<String>) = run { store -> refreshCounts(store, folderIds) }
 
     /** Asks iCloud for just these folders' counts, after something changed in them. */
     private fun refreshCounts(store: IMAPStore, folderIds: Collection<String>) {
@@ -288,15 +338,15 @@ class MailClient(
             add(FetchProfile.Item.CONTENT_INFO)
             add(UIDFolder.FetchProfileItem.UID)
         })
-        val leaving = synchronized(pending) {
-            pending.values.filter { it.folder == folderId && it.validity == f.uidValidity }.flatMap { it.uids }.toSet()
-        }
+        val leaving = leaving(folderId, f.uidValidity)
         runCatching { rememberFeatures(folderId, f.uidValidity, readFeatures(f, messages)) }
+        val summaries = messages.reversed().map { summary(f, it) }
         MessagePage(
             folder = folderId,
             validity = f.uidValidity,
-            total = count - leaving.size,
-            messages = messages.reversed().map { summary(f, it) }.filter { it.uid !in leaving },
+            // Waiting ones are still in iCloud's count; gone ones only while iCloud is catching up.
+            total = count - leaving.waiting.size - summaries.count { it.uid in leaving.gone },
+            messages = summaries.filter { it.uid !in leaving },
             before = start.takeIf { it > 1 && end >= 1 },
         )
     }
@@ -373,11 +423,12 @@ class MailClient(
     }
 
     /** Removes one message for good, such as a draft that has been sent or saved again. */
-    suspend fun deleteForGood(folderId: String, validity: Long, uid: Long) = run(background) { store ->
+    suspend fun deleteForGood(folderId: String, validity: Long, uid: Long) = run { store ->
         val f = open(store, folderId, validity)
         val message = f.getMessageByUID(uid) ?: return@run
         message.setFlag(Flags.Flag.DELETED, true)
         if (store.hasCapability("UIDPLUS")) f.expunge(arrayOf(message)) else f.expunge()
+        rememberGone(folderId, validity, setOf(uid))
         refreshCounts(store, listOf(folderId))
         synchronized(opened) { opened.keys.removeIf { it.startsWith("$folderId\u0000") } }
     }
@@ -455,9 +506,7 @@ class MailClient(
                         add(FetchProfile.Item.CONTENT_INFO)
                         add(UIDFolder.FetchProfileItem.UID)
                     })
-                    val leaving = synchronized(pending) {
-                        pending.values.filter { it.folder == folder.id && it.validity == f.uidValidity }.flatMap { it.uids }.toSet()
-                    }
+                    val leaving = leaving(folder.id, f.uidValidity)
                     runCatching { rememberFeatures(folder.id, f.uidValidity, readFeatures(f, messages)) }
                     for (m in messages) {
                         val summary = runCatching { summary(f, m) }.getOrNull() ?: continue
@@ -576,27 +625,18 @@ class MailClient(
         // meanwhile, and would otherwise show these messages again until the next refresh.
         val removal = synchronized(pending) { pending[id]?.takeIf { !it.sending }?.also { it.sending = true } } ?: return
         try {
-            run(background) { store ->
-                beforeSending()
+            // Over the connection lists use, as the app does: a connection always sees its own
+            // changes, so the next list can't still show these. It takes a moment, not a download.
+            withContext(Dispatchers.IO) { beforeSending() }
+            run { store ->
                 val f = open(store, removal.folder, removal.validity)
                 val messages = f.getMessagesByUID(removal.uids.toLongArray()).filterNotNull().toTypedArray()
-                if (messages.isEmpty()) return@run
-                val target = removal.target
-                if (target != null) {
-                    val destination = store.getFolder(target)
-                    if (store.hasCapability("MOVE")) {
-                        f.moveMessages(messages, destination)
-                        return@run
-                    }
-                    f.copyMessages(messages, destination)
-                }
-                f.setFlags(messages, Flags(Flags.Flag.DELETED), true)
-                // Without UIDPLUS, expunging can only clear every deleted message in the folder.
-                if (store.hasCapability("UIDPLUS")) f.expunge(messages) else f.expunge()
+                if (messages.isNotEmpty()) removeInICloud(store, f, messages, removal.target)
             }
+            rememberGone(removal.folder, removal.validity, removal.uids)
             synchronized(pending) { pending.remove(id) }
             // Only the two folders involved need fresh counts.
-            run(background) { store -> refreshCounts(store, listOfNotNull(removal.folder, removal.target)) }
+            run { store -> refreshCounts(store, listOfNotNull(removal.folder, removal.target)) }
         } catch (e: Exception) {
             System.err.println("Couldn't send a change to iCloud: ${e::class.simpleName}")
         } finally {
@@ -755,6 +795,9 @@ class MailClient(
         const val MAX_DOWNLOAD = 60L * 1024 * 1024
         /** How long a removal waits before going to iCloud, as in the app. */
         const val UNDO_MS = 6_000L
+
+        /** How long lists keep leaving out messages iCloud has just moved or deleted. */
+        const val GONE_MS = 10 * 60_000L
 
         /**
          * Download message parts in 4 MB pieces instead of the mail library's 16 KB: a 3 MB photo
