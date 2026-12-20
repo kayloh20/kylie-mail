@@ -291,6 +291,26 @@ class BodyParserTest {
         }
     }
 
+    @Test fun aSignInCodeWithAnUnknownCharacterSetIsShown() {
+        val body = parse(
+            """
+            From: noreply@game.example
+            Subject: Login verification
+            MIME-Version: 1.0
+            Content-Type: multipart/mixed; boundary="----=_Part_5201_388507439.1797754703778"
+
+            ------=_Part_5201_388507439.1797754703778
+            Content-Type: text/plain; charset=x-made-up
+            Content-Transfer-Encoding: 7bit
+
+            Dear Player,
+            Your verification code is: 1946
+            ------=_Part_5201_388507439.1797754703778--
+            """,
+        )
+        assertTrue("was dropped: ${body.text}", body.text.orEmpty().contains("Your verification code is: 1946"))
+    }
+
     @Test fun sizes() {
         assertEquals("900 B", BodyParser.formatSize(900))
         assertEquals("12 KB", BodyParser.formatSize(12_000))

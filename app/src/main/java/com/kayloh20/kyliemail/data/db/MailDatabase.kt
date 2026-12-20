@@ -11,7 +11,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [FolderEntity::class, MessageEntity::class, PendingAction::class, FilingExampleEntity::class, TrainedFolder::class, DraftEntity::class, AttachmentEntity::class, DraftAttachmentEntity::class, MessageSearchEntity::class],
-    version = 10,
+    version = 11,
     exportSchema = true,
     autoMigrations = [AutoMigration(from = 2, to = 3), AutoMigration(from = 3, to = 4), AutoMigration(from = 4, to = 5), AutoMigration(from = 5, to = 6),
         AutoMigration(from = 6, to = 7, spec = MailDatabase.ReloadBodies::class),
@@ -45,7 +45,7 @@ abstract class MailDatabase : RoomDatabase() {
     companion object {
         fun create(context: Context): MailDatabase =
             Room.databaseBuilder(context, MailDatabase::class.java, "mail.db")
-                .addMigrations(MIGRATION_1_2, MIGRATION_9_10)
+                .addMigrations(MIGRATION_1_2, MIGRATION_9_10, MIGRATION_10_11)
                 .addCallback(searchTriggers)
                 .build()
 
@@ -73,6 +73,17 @@ abstract class MailDatabase : RoomDatabase() {
                     "UPDATE messages SET bodyLoaded = 0 " +
                         "WHERE bodyLoaded = 1 AND hasAttachments = 1 AND (bodyHtml IS NULL OR bodyText IS NULL)",
                 )
+            }
+        }
+
+        /**
+         * Text labelled with a character set or encoding the mail library didn't know was dropped,
+         * so the message opened empty and search couldn't find it. Read those again.
+         */
+        private val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("UPDATE messages SET bodyLoaded = 0 WHERE bodyLoaded = 1 AND bodyText IS NULL AND bodyHtml IS NULL")
+                db.execSQL("UPDATE messages SET textIndexed = 0 WHERE bodyLoaded = 0 AND textIndexed = 1 AND bodyText IS NULL")
             }
         }
     }
