@@ -127,6 +127,7 @@
       <button type="button" data-act="archive" title="Archive (E)">Archive</button>
       <button type="button" data-act="delete" title="Delete (Delete)">Delete</button>
       <button type="button" data-act="move" title="Move to… (M)">Move to…</button>
+      <button type="button" data-act="fileSender" title="File every email from this sender in this folder (Shift+M)">File all from sender…</button>
       <button type="button" data-act="read" title="Mark as read or unread (U)">Mark as unread</button>
       <button type="button" data-act="flag" title="Flag (S)">Flag</button>
     </div>
@@ -165,9 +166,15 @@
   <p class="note">↑ ↓ to choose, Enter to pick, Esc to cancel</p>
 </dialog>
 
-<div id="toast" class="toast" role="status" hidden>
-  <span id="toast-text"></span>
-  <button type="button" id="toast-undo" class="link">Undo</button>
+<div class="notices">
+  <div id="sender-progress" class="toast progress-toast" role="status" hidden>
+    <span id="sender-progress-text"></span>
+    <progress id="sender-progress-meter" max="1"></progress>
+  </div>
+  <div id="toast" class="toast" role="status" hidden>
+    <span id="toast-text"></span>
+    <button type="button" id="toast-undo" class="link">Undo</button>
+  </div>
 </div>
 
 <dialog id="compose" class="compose" aria-labelledby="compose-title">

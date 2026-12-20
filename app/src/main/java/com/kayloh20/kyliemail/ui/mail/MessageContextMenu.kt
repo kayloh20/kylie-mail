@@ -8,6 +8,7 @@ import androidx.compose.material.icons.automirrored.outlined.Reply
 import androidx.compose.material.icons.automirrored.outlined.ReplyAll
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.ContactMail
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.MarkEmailRead
@@ -18,6 +19,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.text.style.TextOverflow
 import com.kayloh20.kyliemail.data.db.MessageSummary
 import com.kayloh20.kyliemail.data.filing.FolderSuggestion
 
@@ -35,6 +37,8 @@ fun MessageContextMenu(
     suggestion: FolderSuggestion? = null,
     onFile: (Long) -> Unit = {},
     writing: WritingActions? = null,
+    /** File Sender, for one message: everything from its sender in its folder. */
+    onFileSender: (() -> Unit)? = null,
 ) {
     if (writing != null && !multiple && !writing.inDrafts) {
         DropdownMenuItem(text = { Text("Reply") }, leadingIcon = { Icon(Icons.AutoMirrored.Outlined.Reply, null) }, trailingIcon = { Shortcut("Ctrl+R") }, onClick = writing.onReply)
@@ -76,6 +80,13 @@ fun MessageContextMenu(
         trailingIcon = { Shortcut("Ctrl+Shift+M") },
         onClick = onMove,
     )
+    if (onFileSender != null && !multiple) {
+        DropdownMenuItem(
+            text = { Text("File all from ${message.fromName.ifBlank { message.fromAddress }}…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            leadingIcon = { Icon(Icons.Outlined.ContactMail, null) },
+            onClick = onFileSender,
+        )
+    }
     HorizontalDivider()
     DropdownMenuItem(
         text = { Text("Delete") },

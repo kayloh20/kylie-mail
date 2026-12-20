@@ -476,12 +476,21 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); }
 #picker input { width: 100%; margin-top: 8px; }
 #picker h2 { margin: 0; }
 
-.toast {
+/* Notices stack at the bottom: File Sender's progress above the latest notice. */
+.notices {
   position: fixed;
   left: 50%;
   bottom: 24px;
   transform: translateX(-50%);
   z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+.notices > * { pointer-events: auto; }
+.toast {
   display: flex;
   gap: 16px;
   align-items: center;
@@ -492,6 +501,8 @@ progress { width: 100%; height: 6px; accent-color: var(--accent); }
   box-shadow: 0 8px 24px rgb(0 0 0 / 0.25);
   max-width: calc(100vw - 32px);
 }
+.toast.progress-toast { flex-direction: column; align-items: stretch; gap: 8px; width: min(440px, calc(100vw - 32px)); padding: 12px 18px; }
+.toast.progress-toast progress { accent-color: var(--accent); }
 .toast button.link { color: var(--bg); text-decoration: underline; }
 .toast button.link:hover { background: transparent; }
 

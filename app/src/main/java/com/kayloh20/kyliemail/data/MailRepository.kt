@@ -52,6 +52,15 @@ class MailRepository(
 
     suspend fun undo(token: UndoToken): Boolean = actions.undo(token)
 
+    /** Files every email in this message's folder from its sender; see [MailActions.fileSender]. */
+    suspend fun fileSender(messageId: Long, targetFolderId: Long): SenderFilingResult = actions.fileSender(messageId, targetFolderId)
+
+    /** How many of a File Sender's moves haven't reached iCloud yet. */
+    fun remaining(batch: SenderBatch): Flow<Int> = actions.remaining(batch)
+
+    /** Sends queued changes now and says how it went. */
+    suspend fun sendQueuedNow(): SyncOutcome = actions.sendNow()
+
     /** Folders recently moved to, newest first, by full name. */
     val recentMoveTargets: StateFlow<List<String>> = moveHistory.recent
 

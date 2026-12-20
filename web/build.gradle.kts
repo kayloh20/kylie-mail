@@ -23,6 +23,7 @@ sourceSets {
             "com/kayloh20/kyliemail/data/mail/FolderRole.kt",
             "com/kayloh20/kyliemail/data/mail/ImapConnector.kt",
             "com/kayloh20/kyliemail/data/mail/MessageContent.kt",
+            "com/kayloh20/kyliemail/data/mail/SenderFiling.kt",
             "com/kayloh20/kyliemail/data/mail/ServerConfig.kt",
             "com/kayloh20/kyliemail/data/filing/FilingModel.kt",
             "com/kayloh20/kyliemail/data/compose/MessageComposer.kt",

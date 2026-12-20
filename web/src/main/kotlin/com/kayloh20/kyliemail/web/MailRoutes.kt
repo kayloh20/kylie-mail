@@ -35,6 +35,8 @@ val FILING_TARGETS = setOf(FolderRole.CUSTOM, FolderRole.ARCHIVE)
     /** The destination folder, for "move". */
     val target: String? = null,
 )
+/** File Sender: everything in [folder] from the sender of message [uid] goes to [target]. */
+@Serializable data class FileSenderBody(val folder: String, val validity: Long, val uid: Long, val target: String)
 @Serializable data class UndoBody(val id: String)
 @Serializable data class TrainBody(val folders: List<String>)
 @Serializable data class FilingFolder(val id: String, val name: String, val trained: Boolean, val examples: Int, val total: Int = 0)
@@ -139,6 +141,26 @@ fun Route.mailRoutes(services: Services) = route("/api") {
             runCatching { services.filing(session).recordMoves(removal.id, target, moved) }
         }
         call.respond(removal)
+    }
+
+    // File Sender: every message from one sender in a folder, found by iCloud (see MailClient.fileSender).
+    post("/messages/file-sender") {
+        val session = call.requireSession(services)
+        val body = call.receive<FileSenderBody>()
+        if (body.target.isEmpty()) throw ApiError(HttpStatusCode.BadRequest, "Choose a folder.")
+        val mail = services.mail(session)
+        val (removal, lessons) = mail.fileSender(body.folder, body.validity, body.uid, body.target)
+        // A lesson for smart filing, as any move is: from the newest few, since a thousand alike teach it no more.
+        if (mail.roleOf(body.target) in FILING_TARGETS) {
+            runCatching { services.filing(session).recordMoves(removal.id, body.target, lessons) }
+        }
+        call.respond(removal)
+    }
+
+    // How far a delete, move or File Sender has got, for the progress bar.
+    get("/messages/removal") {
+        val session = call.requireSession(services)
+        call.respond(services.mail(session).progress(call.param("id")))
     }
 
     post("/messages/undo") {

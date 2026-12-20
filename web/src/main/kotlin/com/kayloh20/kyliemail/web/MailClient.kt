@@ -5,6 +5,7 @@ import com.kayloh20.kyliemail.data.mail.BodyParser
 import com.kayloh20.kyliemail.data.mail.FolderRole
 import com.kayloh20.kyliemail.data.mail.ImapConnector
 import com.kayloh20.kyliemail.data.mail.ParsedBody
+import com.kayloh20.kyliemail.data.mail.SenderFiling
 import com.kayloh20.kyliemail.data.mail.ServerConfig
 import com.kayloh20.kyliemail.data.search.SearchQuery
 import com.kayloh20.kyliemail.data.search.ServerSearch
@@ -90,20 +91,35 @@ import javax.mail.search.MessageIDTerm
     val targetName: String?,
     /** How long Undo works, in milliseconds. */
     val undoMs: Long,
+    /** How many of them are unread. */
+    val unseen: Int = 0,
+    /** For File Sender: the address whose mail is going, as iCloud has it. */
+    val sender: String? = null,
 )
+
+/** How far a removal has got: "waiting" (Undo still works), "sending", "done", "failed" or "undone". */
+@Serializable data class RemovalProgress(val id: String, val state: String, val total: Int, val sent: Int)
 
 /** Messages leaving a folder, held for a moment so the change can be undone. */
 private class PendingRemoval(
     val id: String,
     val folder: String,
     val validity: Long,
-    val uids: Set<Long>,
+    /** In the order they're sent. */
+    val uids: List<Long>,
     val target: String?,
-    val unseen: Int,
+    private val unseenUids: Set<Long>,
     var job: Job? = null,
     /** On its way to iCloud: too late to undo, but still hidden from lists until it's done. */
     var sending: Boolean = false,
-)
+) {
+    /** How many have reached iCloud: they're sent in groups. Changed only under the pending lock. */
+    var sent = 0
+
+    /** The ones that haven't reached iCloud yet. */
+    val waiting: List<Long> get() = uids.subList(sent, uids.size)
+    val unseenWaiting: Int get() = waiting.count { it in unseenUids }
+}
 
 @Serializable data class SearchHit(val folder: String, val validity: Long, val summary: MessageSummary)
 @Serializable data class SkippedFolder(val name: String, val reason: String)
@@ -195,7 +211,7 @@ class MailClient(
         val now = System.currentTimeMillis()
         while (gone.firstOrNull()?.let { it.until < now } == true) gone.removeFirst()
         Leaving(
-            waiting = pending.values.filter { it.folder == folderId && it.validity == validity }.flatMap { it.uids }.toSet(),
+            waiting = pending.values.filter { it.folder == folderId && it.validity == validity }.flatMap { it.waiting }.toSet(),
             gone = gone.filter { it.folder == folderId && it.validity == validity }.flatMap { it.uids }.toSet(),
         )
     }
@@ -210,6 +226,9 @@ class MailClient(
 
     /** For tests: runs just before a removal is sent to iCloud, to hold it there. */
     internal var beforeSending: () -> Unit = {}
+
+    /** For tests: runs after each group of a removal reaches iCloud, with none of the connections held. */
+    internal var afterSendingGroup: () -> Unit = {}
 
     /** Moves or deletes [messages] in iCloud. Tests swap it to act like an iCloud that's behind. */
     internal var removeInICloud: (IMAPStore, IMAPFolder, Array<Message>, String?) -> Unit = { store, f, messages, target ->
@@ -263,7 +282,8 @@ class MailClient(
         if (knownFolders.isEmpty()) folderStore?.load()?.takeIf { it.isNotEmpty() }?.let { knownFolders = it }
         if (knownFolders.isEmpty()) return folders()
         if (System.currentTimeMillis() - knownAt > FULL_REFRESH_MS) refreshInBackground()
-        return withPendingCounts(knownFolders)
+        // Read together with what's waiting, which a removal changes along with these counts.
+        return synchronized(pending) { withPendingCounts(knownFolders) }
     }
 
     private fun refreshInBackground() = synchronized(this) {
@@ -296,15 +316,19 @@ class MailClient(
 
     /** Asks iCloud for just these folders' counts, after something changed in them. */
     private fun refreshCounts(store: IMAPStore, folderIds: Collection<String>) {
-        for (id in folderIds.toSet()) {
+        for ((id, counts) in countsOf(store, folderIds)) rememberCounts(id, counts.first, counts.second, announce = true)
+    }
+
+    /** Unread and total counts for these folders, as iCloud has them right now, without remembering them. */
+    private fun countsOf(store: IMAPStore, folderIds: Collection<String>): Map<String, Pair<Int, Int>> =
+        folderIds.toSet().mapNotNull { id ->
             runCatching {
                 // Asked fresh (STATUS) rather than read from an open folder, which may not have
                 // caught up yet with what this connection or the other one just changed.
                 val f = store.getFolder(id) as IMAPFolder
-                rememberCounts(id, f.unreadMessageCount, f.messageCount, announce = true)
-            }
-        }
-    }
+                id to (f.unreadMessageCount to f.messageCount)
+            }.getOrNull()
+        }.toMap()
 
     /** Counts as they'll be once the changes waiting to be sent have gone through. */
     private fun withPendingCounts(folders: List<FolderInfo>): List<FolderInfo> {
@@ -314,8 +338,9 @@ class MailClient(
             var unread = f.unread
             var total = f.total
             for (p in waiting) {
-                if (p.folder == f.id) { unread -= p.unseen; total -= p.uids.size }
-                if (p.target == f.id) { unread += p.unseen; total += p.uids.size }
+                val (unseen, count) = synchronized(pending) { p.unseenWaiting to p.waiting.size }
+                if (p.folder == f.id) { unread -= unseen; total -= count }
+                if (p.target == f.id) { unread += unseen; total += count }
             }
             f.copy(unread = unread.coerceAtLeast(0), total = total.coerceAtLeast(0))
         }
@@ -392,9 +417,41 @@ class MailClient(
             val f = open(store, folderId, validity)
             val messages = f.getMessagesByUID(uids.toLongArray()).filterNotNull().toTypedArray()
             if (messages.isEmpty()) throw ApiError(HttpStatusCode.NotFound, "Those messages are gone.")
-            messages.count { !it.isSet(Flags.Flag.SEEN) } to readFeatures(f, messages)
+            messages.filter { !it.isSet(Flags.Flag.SEEN) }.map { f.getUID(it) }.toSet() to readFeatures(f, messages)
         }
-        val removal = PendingRemoval(Crypto.b64url(Crypto.randomBytes(12)), folderId, validity, uids.toSet(), target, unseen)
+        val removal = hold(folderId, validity, uids.distinct(), target, unseen)
+        return Removal(removal.id, removal.uids.size, target, folderName(target), undoMs, unseen.size) to features
+    }
+
+    /**
+     * File Sender: every message in [folderId] from the sender of message [uid], moved into [target].
+     * iCloud finds them, so mail this page never listed goes too. Then it's like any move: held for
+     * [undoMs] so it can be undone, then sent in groups ([progress] says how far it's got). Mail
+     * already on its way somewhere is left to that. Returns the removal and the newest few as
+     * smart filing lessons.
+     */
+    suspend fun fileSender(folderId: String, validity: Long, uid: Long, target: String): Pair<Removal, List<MessageFeatures>> {
+        if (target == folderId) throw ApiError(HttpStatusCode.BadRequest, "They're already in that folder.")
+        val found = run { store ->
+            if (!store.getFolder(target).exists()) throw ApiError(HttpStatusCode.NotFound, "That folder doesn't exist any more.")
+            val f = open(store, folderId, validity)
+            val message = f.getMessageByUID(uid) ?: throw ApiError(HttpStatusCode.NotFound, "That message is gone. It may have been moved or deleted.")
+            val address = (message.from?.firstOrNull() as? InternetAddress)?.address?.trim().orEmpty()
+            if (address.isEmpty()) throw ApiError(HttpStatusCode.BadRequest, "This message has no sender address to file by.")
+            val leaving = leaving(folderId, validity)
+            val matches = SenderFiling.find(f, address).filter { it.uid !in leaving }
+            FoundSender(address, matches.map { it.uid }, matches.filter { it.unread }.map { it.uid }.toSet(), readFeatures(f, matches.take(SenderFiling.LESSONS).map { it.message }.toTypedArray()))
+        }
+        if (found.uids.isEmpty()) throw ApiError(HttpStatusCode.Conflict, "Everything from ${found.address} here is already on its way somewhere.")
+        val removal = hold(folderId, validity, found.uids, target, found.unseen)
+        return Removal(removal.id, removal.uids.size, target, folderName(target), undoMs, found.unseen.size, found.address) to found.lessons
+    }
+
+    private class FoundSender(val address: String, val uids: List<Long>, val unseen: Set<Long>, val lessons: List<MessageFeatures>)
+
+    /** Queues a removal, to go to iCloud once the undo window has passed. */
+    private fun hold(folderId: String, validity: Long, uids: List<Long>, target: String?, unseen: Set<Long>): PendingRemoval {
+        val removal = PendingRemoval(Crypto.b64url(Crypto.randomBytes(12)), folderId, validity, uids, target, unseen)
         synchronized(pending) {
             pending[removal.id] = removal
             removal.job = scope.launch {
@@ -402,8 +459,21 @@ class MailClient(
                 send(removal.id)
             }
         }
-        val name = target?.let { t -> knownFolders.find { it.id == t }?.name ?: t.substringAfterLast('/') }
-        return Removal(removal.id, uids.size, target, name, undoMs) to features
+        return removal
+    }
+
+    private fun folderName(id: String?): String? = id?.let { t -> knownFolders.find { it.id == t }?.name ?: t.substringAfterLast('/') }
+
+    /** How far a removal has got, for File Sender's progress bar. Ones that ended are remembered for a while. */
+    fun progress(id: String): RemovalProgress = synchronized(pending) {
+        pending[id]?.let { RemovalProgress(id, if (it.sending) "sending" else "waiting", it.uids.size, it.sent) }
+            ?: ended[id]
+            ?: throw ApiError(HttpStatusCode.NotFound, "There's no such change.")
+    }
+
+    /** How recent removals ended, so a page following one hears how. */
+    private val ended = object : LinkedHashMap<String, RemovalProgress>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, RemovalProgress>) = size > 50
     }
 
     /** Adds [message] to [folderId] with [flags], such as a copy in Sent or a saved draft. */
@@ -601,6 +671,7 @@ class MailClient(
         val removal = pending[id]?.takeIf { !it.sending } ?: return false
         pending.remove(id)
         removal.job?.cancel()
+        ended[id] = RemovalProgress(id, "undone", removal.uids.size, 0)
         true
     }
 
@@ -624,24 +695,45 @@ class MailClient(
         // Stays listed as leaving until iCloud has done it: lists load over the other connection
         // meanwhile, and would otherwise show these messages again until the next refresh.
         val removal = synchronized(pending) { pending[id]?.takeIf { !it.sending }?.also { it.sending = true } } ?: return
+        var done = false
         try {
             // Over the connection lists use, as the app does: a connection always sees its own
             // changes, so the next list can't still show these. It takes a moment, not a download.
             withContext(Dispatchers.IO) { beforeSending() }
-            run { store ->
-                val f = open(store, removal.folder, removal.validity)
-                val messages = f.getMessagesByUID(removal.uids.toLongArray()).filterNotNull().toTypedArray()
-                if (messages.isNotEmpty()) removeInICloud(store, f, messages, removal.target)
+            // In groups, one command each: a File Sender of thousands never holds the connection for
+            // long, so opening a message gets its turn in between, and the page can show progress.
+            for (group in removal.uids.chunked(SenderFiling.CHUNK)) {
+                val counts = run { store ->
+                    val f = open(store, removal.folder, removal.validity)
+                    val messages = f.getMessagesByUID(group.toLongArray()).filterNotNull().filter { !it.isExpunged }.toTypedArray()
+                    if (messages.isNotEmpty()) removeInICloud(store, f, messages, removal.target)
+                    // The two folders' counts with this group moved: only these two need asking.
+                    countsOf(store, listOfNotNull(removal.folder, removal.target))
+                }
+                // Gone before it stops waiting, so lists never show it in between.
+                rememberGone(removal.folder, removal.validity, group.toSet())
+                // The group stops counting as waiting in the same breath as the counts take it in,
+                // so a folder list read halfway never counts it twice or not at all.
+                synchronized(pending) {
+                    removal.sent += group.size
+                    for ((folderId, c) in counts) rememberCounts(folderId, c.first, c.second, announce = true)
+                }
+                withContext(Dispatchers.IO) { afterSendingGroup() }
             }
-            rememberGone(removal.folder, removal.validity, removal.uids)
-            synchronized(pending) { pending.remove(id) }
-            // Only the two folders involved need fresh counts.
-            run { store -> refreshCounts(store, listOfNotNull(removal.folder, removal.target)) }
+            done = true
+            // Ended in the same breath, so a page asking how it went never finds it in neither.
+            synchronized(pending) {
+                pending.remove(id)
+                ended[id] = RemovalProgress(id, "done", removal.uids.size, removal.sent)
+            }
         } catch (e: Exception) {
             System.err.println("Couldn't send a change to iCloud: ${e::class.simpleName}")
         } finally {
-            // If it failed, the messages are still there and show again.
-            synchronized(pending) { pending.remove(id) }
+            // If it failed, the ones not sent yet are still there and show again.
+            synchronized(pending) {
+                pending.remove(id)
+                if (!done) ended[id] = RemovalProgress(id, "failed", removal.uids.size, removal.sent)
+            }
         }
         synchronized(opened) { opened.keys.removeIf { it.startsWith("${removal.folder}\u0000") } }
     }

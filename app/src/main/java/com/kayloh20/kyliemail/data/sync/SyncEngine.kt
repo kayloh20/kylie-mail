@@ -13,6 +13,7 @@ import com.kayloh20.kyliemail.data.db.FilingExampleEntity
 import com.kayloh20.kyliemail.data.mail.FolderRole
 import com.kayloh20.kyliemail.data.mail.ImapConnector
 import com.kayloh20.kyliemail.data.mail.InlineImageStore
+import com.kayloh20.kyliemail.data.mail.SenderFiling
 import com.kayloh20.kyliemail.data.mail.BodyParser
 import com.kayloh20.kyliemail.data.db.AttachmentEntity
 import com.kayloh20.kyliemail.data.mail.makePreview
@@ -46,6 +47,18 @@ data class SkippedFolder(val name: String, val reason: String)
 
 /** What an iCloud search found: the local ids of every match, and any folders it couldn't search. */
 data class ServerSearchResult(val messageIds: List<Long>, val skipped: List<SkippedFolder>)
+
+/** Every email in a folder on iCloud from one address, as File Sender found it. */
+class SenderSearch(
+    /** The folder's UIDVALIDITY when searched: the UIDs only mean something with it. */
+    val uidValidity: Long,
+    /** Newest first. */
+    val uids: List<Long>,
+    val unread: Set<Long>,
+)
+
+/** Why File Sender couldn't go ahead, in words for the person: not a connection problem worth retrying. */
+class SenderFilingProblem(message: String) : Exception(message)
 
 sealed interface SyncOutcome {
     data object Success : SyncOutcome
@@ -270,10 +283,31 @@ class SyncEngine(
             if (newest.isEmpty()) return null
             val messages = remote.getMessages(newest)
             remote.fetch(messages, headerProfile())
-            val byUid = messages.mapNotNull { m -> runCatching { remote.getUID(m) to m }.getOrNull() }.toMap()
+            // Mail on its way out of the folder stays out, as everywhere else.
+            val leaving = actionDao.leavingUids(folder.fullName).toSet()
+            val byUid = messages.mapNotNull { m -> runCatching { remote.getUID(m) to m }.getOrNull() }.toMap().filterKeys { it !in leaving }
             messageDao.insertAll(byUid.mapNotNull { (uid, m) -> runCatching { m.toEntity(folder.id, uid) }.getOrNull() })
             found += byUid.keys.chunked(500).flatMap { messageDao.idsForUids(folder.id, it) }
             return null
+        } finally {
+            runCatching { remote.close(false) }
+        }
+    }
+
+    /**
+     * File Sender's search: every email in [folder] on iCloud from exactly [address], including mail
+     * that was never downloaded. Reads envelopes and flags only.
+     */
+    suspend fun findFromSender(folder: FolderEntity, address: String): SenderSearch = useConnection { store ->
+        val remote = store.getFolder(folder.fullName) as IMAPFolder
+        if (!remote.exists()) throw SenderFilingProblem("${folder.displayName} is no longer on iCloud.")
+        remote.open(Folder.READ_ONLY)
+        try {
+            val local = folderDao.getById(folder.id) ?: throw SenderFilingProblem("${folder.displayName} is no longer on this device.")
+            // The device's UIDs for an older version of the folder would be wrong: it needs a sync first.
+            if (local.uidValidity != remote.uidValidity) throw SenderFilingProblem("${folder.displayName} changed on iCloud. Refresh, then try again.")
+            val matches = SenderFiling.find(remote, address)
+            SenderSearch(remote.uidValidity, matches.map { it.uid }, matches.filter { it.unread }.map { it.uid }.toSet())
         } finally {
             runCatching { remote.close(false) }
         }
@@ -335,7 +369,9 @@ class SyncEngine(
             val entities = older.mapNotNull { m ->
                 runCatching { remote.getUID(m).takeIf { it < oldest }?.let { uid -> m.toEntity(folder.id, uid) } }.getOrNull()
             }
-            messageDao.insertAll(entities)
+            // Filed mail still on its way out (File Sender files old mail too) mustn't come back meanwhile.
+            val leaving = actionDao.leavingUids(folder.fullName).toSet()
+            messageDao.insertAll(entities.filter { it.uid !in leaving })
             return entities.size
         } finally {
             runCatching { remote.close(false) }
@@ -685,7 +721,10 @@ class SyncEngine(
             runCatching { remote.getUID(message) to message }.getOrNull()
         }.toMap()
         val newUids = SyncPlanner.newUids(byUid.keys, local.highestUid)
-        val newEntities = newUids.mapNotNull { uid ->
+        // Mail File Sender is filing can be newer than the last sync: it's leaving, so leave it out.
+        // (Undo brings it back: the newest messages are refilled below.)
+        val leaving = actionDao.leavingUids(local.fullName).toSet()
+        val newEntities = newUids.filter { it !in leaving }.mapNotNull { uid ->
             runCatching { byUid.getValue(uid).toEntity(local.id, uid) }.getOrNull()
         }
         messageDao.insertAll(newEntities)
@@ -754,7 +793,11 @@ class SyncEngine(
         messageDao.insertAll(missing.mapNotNull { (uid, message) -> runCatching { message.toEntity(folder.id, uid) }.getOrNull() })
     }
 
-    /** Replays queued actions. Actions that keep failing are dropped and the local copy is repaired. */
+    /**
+     * Replays queued actions. Flag changes go one by one, in order; moves go many to a command, so
+     * filing a thousand emails from one sender takes ten commands rather than a thousand. Actions
+     * that keep failing are dropped and the local copy is repaired.
+     */
     private suspend fun processActions(store: IMAPStore) {
         val actions = actionDao.ready(System.currentTimeMillis())
         if (actions.isEmpty()) return
@@ -766,23 +809,55 @@ class SyncEngine(
             }
             remote.open(Folder.READ_WRITE)
             try {
-                for (action in group) {
-                    try {
-                        val message = if (action.uidValidity == remote.uidValidity) remote.getMessageByUID(action.uid) else null
-                        // Already gone, or the folder was rebuilt: nothing left to do.
-                        if (message != null && !message.isExpunged) apply(store, remote, message, action)
-                        actionDao.delete(action.id)
-                    } catch (e: FolderClosedException) {
-                        throw e
-                    } catch (e: StoreClosedException) {
-                        throw e
-                    } catch (e: MessagingException) {
-                        if (action.attempts + 1 >= MAX_ATTEMPTS) giveUp(action) else actionDao.countAttempt(action.id)
-                    }
+                // The folder was rebuilt since: nothing left to do for these.
+                val (current, stale) = group.partition { it.uidValidity == remote.uidValidity }
+                stale.map { it.id }.chunked(500).forEach { actionDao.deleteAll(it) }
+                for (action in current.filter { it.type != ActionType.MOVE }) applyOne(store, remote, action)
+                for ((_, sameTarget) in current.filter { it.type == ActionType.MOVE }.groupBy { it.targetFolderName }) {
+                    for (batch in sameTarget.chunked(SenderFiling.CHUNK)) moveBatch(store, remote, batch)
                 }
             } finally {
                 runCatching { remote.close(false) }
             }
+        }
+    }
+
+    /** Sends one action. A message that's already gone needs nothing more. */
+    private suspend fun applyOne(store: IMAPStore, remote: IMAPFolder, action: PendingAction) {
+        try {
+            val message = remote.getMessageByUID(action.uid)
+            if (message != null && !message.isExpunged) apply(store, remote, message, action)
+            actionDao.delete(action.id)
+        } catch (e: FolderClosedException) {
+            throw e
+        } catch (e: StoreClosedException) {
+            throw e
+        } catch (e: MessagingException) {
+            if (action.attempts + 1 >= MAX_ATTEMPTS) giveUp(action) else actionDao.countAttempt(action.id)
+        }
+    }
+
+    /**
+     * Moves [batch] (one folder, one destination) with a single command. If iCloud refuses the
+     * group, each is tried on its own, so one troublesome message can't hold up the rest.
+     */
+    private suspend fun moveBatch(store: IMAPStore, remote: IMAPFolder, batch: List<PendingAction>) {
+        if (batch.size == 1) return applyOne(store, remote, batch.single())
+        try {
+            val targetName = batch.first().targetFolderName ?: throw MessagingException("No target folder")
+            val target = store.getFolder(targetName)
+            if (!target.exists()) throw MessagingException("Folder $targetName no longer exists")
+            // One request finds them all; ones already gone come back as null.
+            val messages = remote.getMessagesByUID(batch.map { it.uid }.toLongArray())
+                .filterNotNull().filter { !it.isExpunged }.toTypedArray()
+            if (messages.isNotEmpty()) move(store, remote, messages, target)
+            actionDao.deleteAll(batch.map { it.id })
+        } catch (e: FolderClosedException) {
+            throw e
+        } catch (e: StoreClosedException) {
+            throw e
+        } catch (e: MessagingException) {
+            for (action in batch) applyOne(store, remote, action)
         }
     }
 
@@ -795,21 +870,25 @@ class SyncEngine(
             ActionType.MOVE -> {
                 val target = store.getFolder(action.targetFolderName ?: throw MessagingException("No target folder"))
                 if (!target.exists()) throw MessagingException("Folder ${action.targetFolderName} no longer exists")
-                if (store.hasCapability("MOVE")) {
-                    folder.moveMessages(arrayOf(message), target)
-                } else {
-                    folder.copyMessages(arrayOf(message), target)
-                    removeForGood(store, folder, message)
-                }
+                move(store, folder, arrayOf(message), target)
             }
-            ActionType.DELETE_PERMANENTLY -> removeForGood(store, folder, message)
+            ActionType.DELETE_PERMANENTLY -> removeForGood(store, folder, arrayOf(message))
         }
     }
 
-    private fun removeForGood(store: IMAPStore, folder: IMAPFolder, message: Message) {
-        message.setFlag(Flags.Flag.DELETED, true)
-        // UID EXPUNGE removes just this message; plain EXPUNGE would also purge others marked deleted.
-        if (store.hasCapability("UIDPLUS")) folder.expunge(arrayOf(message)) else folder.expunge()
+    private fun move(store: IMAPStore, folder: IMAPFolder, messages: Array<Message>, target: Folder) {
+        if (store.hasCapability("MOVE")) {
+            folder.moveMessages(messages, target)
+        } else {
+            folder.copyMessages(messages, target)
+            removeForGood(store, folder, messages)
+        }
+    }
+
+    private fun removeForGood(store: IMAPStore, folder: IMAPFolder, messages: Array<Message>) {
+        folder.setFlags(messages, Flags(Flags.Flag.DELETED), true)
+        // UID EXPUNGE removes just these; plain EXPUNGE would also purge others marked deleted.
+        if (store.hasCapability("UIDPLUS")) folder.expunge(messages) else folder.expunge()
     }
 
     private suspend fun giveUp(action: PendingAction) {

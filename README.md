@@ -13,6 +13,9 @@ Early development. What works today:
 - Background sync every 15 minutes
 - Adaptive layout: three panes on wide windows, two on medium, one on phones
 - Resizable message list, arrow keys to move through messages, Esc to close one, selectable message text
+- File Sender: *File all from …* (right-click or the toolbar) files every email from one sender in a folder at
+  once, including mail that isn't on the device, since iCloud finds it. Undo works for 6 seconds, then a progress
+  bar follows it to iCloud in groups of 100. The web version does the same (see [`web/`](web/README.md#file-sender))
 
 Planned next: notifications with near-instant delivery (IMAP IDLE), an offline action queue for
 delete, move, mark read and flag, right-click menus, multi-select, a move-to-folder shortcut, and

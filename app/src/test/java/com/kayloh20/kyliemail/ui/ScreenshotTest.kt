@@ -50,6 +50,12 @@ import com.kayloh20.kyliemail.ui.mail.FolderPane
 import com.kayloh20.kyliemail.ui.mail.MessageDetailPane
 import com.kayloh20.kyliemail.ui.mail.MessageListPane
 import com.kayloh20.kyliemail.ui.mail.PaneDivider
+import com.kayloh20.kyliemail.ui.mail.MessageContextMenu
+import com.kayloh20.kyliemail.ui.mail.SenderFilingBar
+import com.kayloh20.kyliemail.ui.mail.SenderFilingProgress
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import com.kayloh20.kyliemail.ui.theme.KylieMailTheme
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -171,6 +177,71 @@ class ScreenshotTest {
                             onRemove = {},
                         ),
                     )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun fileSenderLight() = fileSender("build/screenshots/file-sender-light.png", dark = false)
+
+    @Test
+    fun fileSenderDark() = fileSender("build/screenshots/file-sender-dark.png", dark = true)
+
+    /** File Sender: the right-click menu, the reading pane's toolbar, and the progress bar as it finds, then files. */
+    private fun fileSender(path: String, dark: Boolean) {
+        val store = InlineImageStore(Files.createTempDirectory("inline").toFile())
+        captureRoboImage(path) {
+            KylieMailTheme(darkTheme = dark) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    Row(Modifier.padding(24.dp), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                        Surface(shape = RoundedCornerShape(12.dp), shadowElevation = 6.dp, modifier = Modifier.width(300.dp)) {
+                            Column(Modifier.padding(vertical = 8.dp)) {
+                                MessageContextMenu(
+                                    message = messages[1],
+                                    multiple = false,
+                                    canArchive = true,
+                                    onToggleRead = {},
+                                    onToggleFlag = {},
+                                    onArchive = {},
+                                    onMove = {},
+                                    onDelete = {},
+                                    writing = WritingActions(false, {}, {}, {}, {}),
+                                    onFileSender = {},
+                                )
+                            }
+                        }
+                        Column(Modifier.width(760.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                            MessageDetailPane(
+                                message = open,
+                                selectionCount = 1,
+                                bodyError = null,
+                                remoteImagesAllowed = false,
+                                inlineImages = store,
+                                onRetryBody = {},
+                                onLoadRemoteImages = {},
+                                onTrustSender = {},
+                                canArchive = true,
+                                onArchive = {},
+                                onDelete = {},
+                                onToggleRead = {},
+                                onToggleFlag = {},
+                                onMove = {},
+                                onClearSelection = {},
+                                suggestions = emptyList(),
+                                filingTrained = true,
+                                onFile = {},
+                                onTrainFiling = {},
+                                writing = WritingActions(false, {}, {}, {}, {}),
+                                files = FileActions(emptyList(), emptySet(), {}, {}, {}),
+                                onBack = null,
+                                modifier = Modifier.fillMaxWidth().height(260.dp),
+                                onFileSender = {},
+                            )
+                            SenderFilingBar(SenderFilingProgress.Finding("Madison Clarke"))
+                            SenderFilingBar(SenderFilingProgress.Filing("Madison Clarke", "Cheer Squad", 300, 1243))
+                        }
+                    }
                 }
             }
         }
