@@ -2,7 +2,9 @@ package com.kayloh20.kyliemail.ui.mail
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.kayloh20.kyliemail.data.MailActions
 import com.kayloh20.kyliemail.data.MailRepository
+import com.kayloh20.kyliemail.data.SenderFilingResult
 import com.kayloh20.kyliemail.data.UndoToken
 import com.kayloh20.kyliemail.data.MailAttachments
 import com.kayloh20.kyliemail.data.db.AttachmentEntity
@@ -12,6 +14,8 @@ import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import com.kayloh20.kyliemail.data.compose.Outbox
 import com.kayloh20.kyliemail.data.compose.ReplyMode
@@ -63,8 +67,20 @@ sealed interface ServerSearchState {
     data class Failed(val message: String) : ServerSearchState
 }
 
-/** Which folder picker is open: moving the selection, or jumping to a folder. */
-enum class PickerMode { MOVE, GO_TO }
+/** Which folder picker is open: moving the selection, filing everything from its sender, or jumping to a folder. */
+enum class PickerMode { MOVE, FILE_SENDER, GO_TO }
+
+/** The email File Sender files by: everything in its folder from its sender goes. */
+data class SenderChoice(val messageId: Long, val folderId: Long, val name: String, val address: String)
+
+/** File Sender's progress bar: finding the sender's mail on iCloud, then filing it there. */
+sealed interface SenderFilingProgress {
+    val sender: String
+
+    data class Finding(override val sender: String) : SenderFilingProgress
+
+    data class Filing(override val sender: String, val targetName: String, val done: Int, val total: Int) : SenderFilingProgress
+}
 
 /** A short message at the bottom of the screen, with Undo when the change can still be taken back. */
 data class Notice(
@@ -247,6 +263,11 @@ class MailViewModel(
     private val _notice = MutableStateFlow<Notice?>(null)
     val notice: StateFlow<Notice?> = _notice.asStateFlow()
 
+    private val _senderFiling = MutableStateFlow<SenderFilingProgress?>(null)
+
+    /** File Sender at work, for its progress bar; null when it isn't. */
+    val senderFiling: StateFlow<SenderFilingProgress?> = _senderFiling.asStateFlow()
+
     init {
         viewModelScope.launch {
             val list = folders.first { it.isNotEmpty() }
@@ -421,6 +442,12 @@ class MailViewModel(
         val token = notice.undo ?: return
         viewModelScope.launch {
             if (repository.undo(token)) {
+                // Taken back before anything reached iCloud: there's nothing left to follow.
+                if (token === senderUndo) {
+                    senderJob?.cancel()
+                    senderUndo = null
+                    _senderFiling.value = null
+                }
                 notice.restore?.let { _selection.value = it }
             } else {
                 _notice.value = Notice("Too late to undo. The change was already sent to iCloud.")
@@ -536,7 +563,7 @@ class MailViewModel(
     val pickerSuggestions: StateFlow<PickerSuggestions> = _pickerSuggestions.asStateFlow()
     private var pickerSuggestionsJob: Job? = null
 
-    private fun showMovePicker() {
+    private fun showMovePicker(mode: PickerMode = PickerMode.MOVE) {
         val ids = targets()
         if (ids.isEmpty()) return
         pickerSuggestionsJob?.cancel()
@@ -555,8 +582,98 @@ class MailViewModel(
                 _pickerSuggestions.value = PickerSuggestions.Ready(list)
             }
         }
-        _picker.value = PickerMode.MOVE
+        _picker.value = mode
     }
+
+    /** Who File Sender would file, while its picker is open. */
+    var senderChoice: SenderChoice? = null
+        private set
+
+    /**
+     * File Sender: pick a folder, and every email from the selected message's sender in its folder
+     * goes there, including ones that were never downloaded. One message at a time.
+     */
+    fun openFileSenderPicker() {
+        val id = targets().singleOrNull() ?: return
+        val message = messages.value.firstOrNull { it.id == id }
+            ?: selectedMessage.value?.takeIf { it.id == id }?.let { MessageSummary(it.id, it.uid, it.subject, it.fromName, it.fromAddress, "", it.receivedAt, it.isSeen, it.isFlagged, it.hasAttachments, it.folderId) }
+            ?: return
+        if (message.fromAddress.isBlank()) {
+            _notice.value = Notice("This email has no sender address to file by.")
+            return
+        }
+        senderChoice = SenderChoice(message.id, message.folderId, message.fromName.ifBlank { message.fromAddress }, message.fromAddress)
+        showMovePicker(PickerMode.FILE_SENDER)
+    }
+
+    private var senderJob: Job? = null
+    private var senderUndo: UndoToken? = null
+
+    private fun fileSender(choice: SenderChoice, targetFolderId: Long) {
+        _senderFiling.value?.let { busy ->
+            _notice.value = Notice("Still filing mail from ${busy.sender}. Try again when it's done.")
+            return
+        }
+        // What leaves the list here: what's shown from that address in that folder.
+        val leaving = messages.value.filter { it.folderId == choice.folderId && it.fromAddress.equals(choice.address, ignoreCase = true) }.map { it.id }.toSet()
+        val before = _selection.value
+        val next = if (before.ids.any { it in leaving }) SelectionRules.afterRemoval(order(), leaving) else before
+        _senderFiling.value = SenderFilingProgress.Finding(choice.name)
+        senderJob = viewModelScope.launch {
+            val result = try {
+                repository.fileSender(choice.messageId, targetFolderId)
+            } catch (e: CancellationException) {
+                _senderFiling.value = null
+                throw e
+            }
+            when (result) {
+                is SenderFilingResult.Failed -> {
+                    _senderFiling.value = null
+                    _notice.value = Notice(result.message)
+                }
+                is SenderFilingResult.Queued -> {
+                    _senderFiling.value = null
+                    if (_selection.value == before) _selection.value = next
+                    senderUndo = result.undo
+                    _notice.value = Notice("Filing ${count(result.count)} from ${choice.name} to ${result.targetName}", result.undo, before)
+                    // Nothing reaches iCloud until Undo has had its chance; Undo cancels this.
+                    delay(MailActions.UNDO_WINDOW_MS + 250)
+                    senderUndo = null
+                    followFiling(choice.name, result)
+                }
+            }
+        }
+    }
+
+    /** Shows how far a File Sender has got while its moves go to iCloud, then how it ended. */
+    private suspend fun followFiling(sender: String, queued: SenderFilingResult.Queued) {
+        val total = queued.count
+        _senderFiling.value = SenderFilingProgress.Filing(sender, queued.targetName, 0, total)
+        val outcome = try {
+            coroutineScope {
+                val watcher = launch {
+                    repository.remaining(queued.batch).collect { left ->
+                        _senderFiling.value = SenderFilingProgress.Filing(sender, queued.targetName, total - left, total)
+                    }
+                }
+                repository.sendQueuedNow().also { watcher.cancel() }
+            }
+        } finally {
+            _senderFiling.value = null
+        }
+        val left = repository.remaining(queued.batch).first()
+        _notice.value = Notice(
+            when {
+                left == 0 -> "Filed ${count(total)} from $sender to ${queued.targetName}"
+                else -> {
+                    val why = (outcome as? SyncOutcome.Failed)?.message?.let { " ($it)" }.orEmpty()
+                    "Filed ${total - left} of ${count(total)} from $sender. The rest will be filed at the next sync$why."
+                }
+            },
+        )
+    }
+
+    private fun count(n: Int) = if (n == 1) "1 message" else "%,d messages".format(n)
 
     private fun clearPickerSuggestions() {
         pickerSuggestionsJob?.cancel()
@@ -571,6 +688,7 @@ class MailViewModel(
     fun closePicker() {
         _picker.value = null
         moveOverride = null
+        senderChoice = null
         clearPickerSuggestions()
     }
 
@@ -579,10 +697,12 @@ class MailViewModel(
         _picker.value = null
         when (mode) {
             PickerMode.MOVE -> moveSelected(id)
+            PickerMode.FILE_SENDER -> senderChoice?.let { fileSender(it, id) }
             PickerMode.GO_TO -> selectFolder(id)
             null -> Unit
         }
         moveOverride = null
+        senderChoice = null
         clearPickerSuggestions()
     }
 

@@ -12,6 +12,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -82,6 +83,7 @@ fun MailScreen(
     val picker by viewModel.picker.collectAsStateWithLifecycle()
     var confirmSignOut by remember { mutableStateOf(false) }
     val notice by viewModel.notice.collectAsStateWithLifecycle()
+    val senderFiling by viewModel.senderFiling.collectAsStateWithLifecycle()
     val recentMoveTargets by viewModel.recentMoveTargets.collectAsStateWithLifecycle()
     val suggestions by viewModel.suggestions.collectAsStateWithLifecycle()
     val pickerSuggestions by viewModel.pickerSuggestions.collectAsStateWithLifecycle()
@@ -301,6 +303,7 @@ fun MailScreen(
                 onDelete = { close(); viewModel.deleteSelected() },
                 suggestion = suggestions.firstOrNull { it.confident },
                 onFile = { id -> close(); viewModel.moveSelected(id) },
+                onFileSender = if (inDrafts) null else ({ close(); viewModel.openFileSenderPicker() }),
                 writing = WritingActions(
                     inDrafts = inDrafts,
                     onReply = { close(); writing.onReply() },
@@ -345,6 +348,7 @@ fun MailScreen(
         files = files,
         onBack = if (showBack) ({ viewModel.clearSelection() }) else null,
         modifier = paneModifier,
+        onFileSender = viewModel::openFileSenderPicker,
     )
 
     BoxWithConstraints(modifier.fillMaxSize().then(keyModifier)) {
@@ -394,7 +398,10 @@ fun MailScreen(
             }
         }
 
-        SnackbarHost(snackbarHost, Modifier.align(Alignment.BottomCenter))
+        Column(Modifier.align(Alignment.BottomCenter), horizontalAlignment = Alignment.CenterHorizontally) {
+            senderFiling?.let { SenderFilingBar(it) }
+            SnackbarHost(snackbarHost)
+        }
     }
 
     if (confirmSignOut) {
@@ -415,6 +422,18 @@ fun MailScreen(
                 folders = folders,
                 recentFullNames = recentMoveTargets,
                 excludeId = selectedFolderId,
+                onPick = viewModel::pickFolder,
+                onDismiss = viewModel::closePicker,
+                suggestions = pickerSuggestions,
+            )
+        }
+        PickerMode.FILE_SENDER -> {
+            val choice = viewModel.senderChoice
+            FolderPickerDialog(
+                title = "File all mail from ${choice?.name ?: "this sender"} to…",
+                folders = folders,
+                recentFullNames = recentMoveTargets,
+                excludeId = choice?.folderId ?: selectedFolderId,
                 onPick = viewModel::pickFolder,
                 onDismiss = viewModel::closePicker,
                 suggestions = pickerSuggestions,

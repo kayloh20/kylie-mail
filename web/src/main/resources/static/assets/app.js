@@ -817,7 +817,7 @@ function updateToolbar() {
   buttons.delete.textContent = deletesForGood() ? "Delete for good" : "Delete";
   const single = chosen.length === 1;
   const drafts = inDrafts();
-  for (const name of ["reply", "replyAll", "forward"]) buttons[name].hidden = !single || drafts;
+  for (const name of ["reply", "replyAll", "forward", "fileSender"]) buttons[name].hidden = !single || drafts;
   buttons.editDraft.hidden = !single || !drafts;
 }
 
@@ -1012,6 +1012,9 @@ function act(action) {
       return removeSelected("delete");
     case "move":
       return openPicker("move");
+    case "fileSender":
+      if (chosen.length === 1) openPicker("sender");
+      return;
     case "reply":
     case "replyAll":
     case "forward":
@@ -1100,7 +1103,7 @@ async function removeSelected(action, target = null) {
       });
       adjustCounts(group.folder, -unseen, -groupItems.length);
       if (removal.target) adjustCounts(removal.target, unseen, groupItems.length);
-      done.push({ removal, items: groupItems, unseen });
+      done.push({ removal, items: groupItems, unseen, folder: group.folder, count: groupItems.length });
     } catch (e) {
       failed.push(...groupItems);
       error = e;
@@ -1131,6 +1134,126 @@ async function removeSelected(action, target = null) {
   toast(error ? `${text}. ${error.message}` : text, first.undoMs);
 }
 
+// File Sender
+
+/** The File Sender running now, if any: one at a time, so its progress bar has one story to tell. */
+const sender = { job: null };
+
+/**
+ * File Sender: every email in the selected message's folder from its sender goes to [target],
+ * including ones this page never listed: the server asks iCloud for them. Like a move, it leaves
+ * the list at once and Undo works for a few seconds; then a bar shows the groups going to iCloud.
+ */
+async function fileSender(target) {
+  const chosen = selectedMessages();
+  if (chosen.length !== 1) return;
+  const m = chosen[0];
+  if (sender.job) return toast(`Still filing mail from ${sender.job.name}. Try again when it's done.`);
+  const name = m.fromName || m.fromAddress;
+  const listId = mail.listId;
+  sender.job = { name, id: null };
+  showSenderProgress(`Finding mail from ${name}…`, null);
+  mail.busy++;
+  let removal;
+  try {
+    removal = await api("POST", "/api/messages/file-sender", { folder: m.folder, validity: m.validity, uid: m.uid, target });
+  } catch (e) {
+    sender.job = null;
+    hideSenderProgress();
+    return toast(e.message);
+  } finally {
+    mail.busy--;
+  }
+  hideSenderProgress();
+  sender.job.id = removal.id;
+
+  // Off the list at once: everything shown from that address in that folder, as the server matches it.
+  const address = (removal.sender || m.fromAddress).toLowerCase();
+  const leaving = (x) => x.folder === m.folder && x.validity === m.validity && (x.fromAddress || "").toLowerCase() === address;
+  const items = mail.messages.map((x, index) => ({ m: x, index })).filter(({ m: x }) => leaving(x));
+  if (mail.listId === listId) {
+    const wasOpen = mail.selected.size === 1 && mail.selected.has(m.key);
+    const lastIndex = items.length ? items[items.length - 1].index : indexOf(m.key);
+    const next = mail.messages.slice(lastIndex + 1).find((x) => !leaving(x)) ||
+      mail.messages.slice(0, items.length ? items[0].index : lastIndex).reverse().find((x) => !leaving(x));
+    mail.messages = mail.messages.filter((x) => !leaving(x));
+    // A refresh already on its way was read before this and would bring these back.
+    mail.removals = (mail.removals || 0) + 1;
+    mail.selected = new Set([...mail.selected].filter((key) => indexOf(key) >= 0));
+    mail.anchor = null;
+    mail.cursor = next ? next.key : null;
+    renderMessages();
+    if (next && wasOpen) selectOnly(next.key);
+    else syncReader();
+  }
+  adjustCounts(m.folder, -removal.unseen, -removal.count);
+  adjustCounts(target, removal.unseen, removal.count);
+  renderFolders();
+
+  const targetName = removal.targetName || "another folder";
+  mail.lastRemoval = { listId, parts: [{ removal, items, unseen: removal.unseen, folder: m.folder, count: removal.count }] };
+  mail.undo = undo;
+  toast(`Filing ${plural(removal.count, "message")} from ${name} to ${targetName}`, removal.undoMs);
+  followSender(removal, name, targetName, folderById(m.folder)?.name || "the folder");
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Shows how far a File Sender has got once Undo has had its chance, then how it ended. */
+async function followSender(removal, name, targetName, fromName) {
+  await sleep(removal.undoMs);
+  let misses = 0;
+  while (sender.job && sender.job.id === removal.id) {
+    let p = null;
+    try {
+      p = await api("GET", `/api/messages/removal?id=${encodeURIComponent(removal.id)}`, undefined, { background: true });
+      misses = 0;
+    } catch (e) {
+      // A dropped request: try again a few times before giving up on following it.
+      if (e.status === 404 || ++misses > 5) break;
+    }
+    if (!sender.job || sender.job.id !== removal.id) return; // undone meanwhile
+    if (p && (p.state === "waiting" || p.state === "sending")) {
+      if (p.state === "sending") showSenderProgress(`Filing mail from ${name} to ${targetName}: ${p.sent.toLocaleString()} of ${p.total.toLocaleString()}`, p.total ? p.sent / p.total : 0);
+      await sleep(400);
+      continue;
+    }
+    stopFollowingSender();
+    if (!p || p.state === "undone") return;
+    if (p.state === "done") {
+      toast(`Filed ${plural(p.total, "message")} from ${name} to ${targetName}`);
+    } else {
+      toast(p.sent
+        ? `Filed ${p.sent.toLocaleString()} of ${plural(p.total, "message")} from ${name}. Couldn't reach iCloud for the rest, so they stay in ${fromName}.`
+        : `Couldn't reach iCloud to file mail from ${name}, so it stays in ${fromName}.`);
+      // What didn't go shows again.
+      softRefresh();
+    }
+    if (!mail.search && mail.folder === removal.target) softRefresh();
+    loadFolders().catch(() => {});
+    return;
+  }
+  stopFollowingSender();
+}
+
+function stopFollowingSender() {
+  sender.job = null;
+  hideSenderProgress();
+}
+
+/** The bar above the notices: [fraction] from 0 to 1, or null while it can't tell yet. */
+function showSenderProgress(text, fraction) {
+  $("sender-progress-text").textContent = text;
+  const meter = $("sender-progress-meter");
+  if (fraction === null) meter.removeAttribute("value");
+  else meter.value = fraction;
+  $("sender-progress").hidden = false;
+}
+
+function hideSenderProgress() {
+  $("sender-progress").hidden = true;
+}
+
 function restore(items) {
   for (const { m, index } of [...items].sort((a, b) => a.index - b.index)) {
     if (indexOf(m.key) < 0) mail.messages.splice(Math.min(index, mail.messages.length), 0, m);
@@ -1148,15 +1271,16 @@ async function undo() {
   hideToast();
   const back = [];
   let late = false;
-  for (const { removal, items, unseen } of last.parts) {
+  for (const { removal, items, unseen, folder, count } of last.parts) {
     try {
       const result = await api("POST", "/api/messages/undo", { id: removal.id });
       if (!result.undone) {
         late = true;
         continue;
       }
-      adjustCounts(items[0].m.folder, unseen, items.length);
-      if (removal.target) adjustCounts(removal.target, -unseen, -items.length);
+      if (sender.job && sender.job.id === removal.id) stopFollowingSender();
+      adjustCounts(folder, unseen, count);
+      if (removal.target) adjustCounts(removal.target, -unseen, -count);
       back.push(...items);
     } catch (e) {
       late = true;
@@ -1234,7 +1358,8 @@ function openMenu(x, y) {
       : [item("Reply", "R", "reply"), item("Reply all", "A", "replyAll"), item("Forward", "F", "forward"), el("hr")])
     : [];
   const menu = $("menu");
-  menu.replaceChildren(
+  // Items that don't apply are null, and must be left out rather than shown as "null".
+  menu.replaceChildren(...[
     ...writing,
     fileTo,
     fileTo ? el("hr") : null,
@@ -1243,8 +1368,9 @@ function openMenu(x, y) {
     el("hr"),
     canArchive() ? item("Archive", "E", "archive") : null,
     item("Move to…", "M", "move"),
+    single && !inDrafts() ? item(`File all from ${chosen[0].fromName || chosen[0].fromAddress}…`, "⇧M", "fileSender") : null,
     item(deletesForGood() ? "Delete for good" : "Delete", isMac ? "⌫" : "Del", "delete"),
-  );
+  ].filter(Boolean));
   menu.hidden = false;
   const rect = menu.getBoundingClientRect();
   menu.style.left = `${Math.min(x, window.innerWidth - rect.width - 8)}px`;
@@ -1274,9 +1400,12 @@ function onMenuKey(event) {
 const picker = { mode: "move", options: [], highlight: 0 };
 
 function openPicker(mode) {
-  if (mode === "move" && !mail.selected.size) return;
+  if (mode !== "goto" && !mail.selected.size) return;
   picker.mode = mode;
-  $("picker-title").textContent = mode === "move" ? `Move ${plural(mail.selected.size, "message")} to…` : "Go to folder";
+  const from = selectedMessages()[0];
+  $("picker-title").textContent = mode === "move" ? `Move ${plural(mail.selected.size, "message")} to…`
+    : mode === "sender" ? `File all mail from ${from.fromName || from.fromAddress} to…`
+    : "Go to folder";
   $("picker-filter").value = "";
   picker.highlight = 0;
   renderPicker();
@@ -1287,9 +1416,10 @@ function openPicker(mode) {
 function renderPicker() {
   const query = $("picker-filter").value.trim().toLowerCase();
   const from = selectionFolder();
-  const folders = mail.folders.filter((f) => (picker.mode !== "move" || f.id !== from) && f.name.toLowerCase().includes(query));
+  const filing = picker.mode === "move" || picker.mode === "sender";
+  const folders = mail.folders.filter((f) => (!filing || f.id !== from) && f.name.toLowerCase().includes(query));
   // Moving: smart filing's best guesses first, with why, as in the app.
-  const suggested = picker.mode === "move" && !query
+  const suggested = filing && !query
     ? currentSuggestions().map((s) => ({ ...mail.folders.find((f) => f.id === s.folder), reason: s.reason })).filter((f) => f.id)
     : [];
   picker.options = [...suggested, ...folders];
@@ -1319,6 +1449,7 @@ function pick(folder) {
   $("picker").close();
   if (!folder) return;
   if (picker.mode === "move") removeSelected("move", folder.id);
+  else if (picker.mode === "sender") fileSender(folder.id);
   else openFolder(folder.id);
 }
 
@@ -1630,7 +1761,7 @@ function onKey(event) {
       act("archive");
       break;
     case "m":
-      act("move");
+      act(event.shiftKey ? "fileSender" : "move");
       break;
     case "u":
       act("read");

@@ -797,4 +797,125 @@ class MailFlowTest {
         val reply = get("/api/filing/suggest?folder=INBOX&validity=${inbox.validity}&uids=${order.uid}").read(SuggestReply.serializer())
         assertEquals("Receipts", reply.suggestions.first().folder)
     }
+
+    // File Sender
+
+    private suspend fun Browser.fileSender(page: MessagePage, uid: Long, target: String) =
+        post("/api/messages/file-sender", """{"folder":"${page.folder}","validity":${page.validity},"uid":$uid,"target":"$target"}""")
+
+    private suspend fun Browser.progress(id: String) = get("/api/messages/removal?id=$id").read(RemovalProgress.serializer())
+
+    /** [count] more emails from the shop, older than everything else, so the first page doesn't list them. */
+    private fun moreFromTheShop(count: Int) {
+        val day = 24 * 60 * 60 * 1000L
+        repeat(count) { i ->
+            mail.deliver(mail.message("Shop <orders@shop.example>", "Order update $i", java.util.Date(System.currentTimeMillis() - (200 + i) * day)) { setText("Update $i") })
+        }
+    }
+
+    @Test
+    fun fileSenderFilesEverythingFromTheSenderInGroupsEvenMailNeverListed() = server(undoMs = 200) {
+        moreFromTheShop(130)
+        // Addresses iCloud's FROM search also finds, which must stay.
+        mail.deliver(mail.message("Big Orders <bigorders@shop.example>", "Not from the shop") { setText("Hi") })
+        mail.deliver(mail.message("Shop AU <orders@shop.example.au>", "Not from the shop either") { setText("Hi") })
+        val inbox = inbox()
+        assertEquals(136, inbox.total)
+        assertEquals(50, inbox.messages.size, "only the first page is listed")
+        assertTrue(inbox.messages.none { it.subject == "Your order has shipped" }, "the first email from the shop isn't listed")
+        val update = inbox.messages.first { it.fromAddress == "orders@shop.example" }
+
+        // Count the commands, and hold the move after its first group to look at it halfway.
+        val client = services.sessions.get(token, touch = false)!!.mail!!
+        val inICloud = client.removeInICloud
+        val groups = java.util.concurrent.atomic.AtomicInteger()
+        client.removeInICloud = { store, f, messages, target ->
+            groups.incrementAndGet()
+            inICloud(store, f, messages, target)
+        }
+        val halfway = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        client.afterSendingGroup = {
+            if (groups.get() == 1) {
+                halfway.countDown()
+                release.await(10, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }
+
+        val removal = fileSender(inbox, update.uid, "Receipts").read(Removal.serializer())
+        assertEquals(131, removal.count)
+        assertEquals(131, removal.unseen)
+        assertEquals("orders@shop.example", removal.sender)
+        assertEquals("Receipts", removal.targetName)
+
+        // Gone from the list and the counts at once.
+        val waiting = inbox()
+        assertEquals(5, waiting.total)
+        assertTrue(waiting.messages.none { it.fromAddress == "orders@shop.example" })
+        val counts = folders().associateBy { it.name }
+        assertEquals(5, counts.getValue("Inbox").total)
+        assertEquals(136, counts.getValue("Receipts").total)
+
+        // Halfway: one group in iCloud, the rest waiting, none of it listed, nothing counted twice.
+        assertTrue(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { halfway.await(10, java.util.concurrent.TimeUnit.SECONDS) })
+        assertEquals(RemovalProgress(removal.id, "sending", 131, 100), progress(removal.id))
+        val half = inbox()
+        assertEquals(5, half.total)
+        assertTrue(half.messages.none { it.fromAddress == "orders@shop.example" })
+        // Folder counts listed halfway already add up: the group in iCloud, plus the rest on their way.
+        val halfCounts = folders().associateBy { it.name }
+        assertEquals(5, halfCounts.getValue("Inbox").total)
+        assertEquals(136, halfCounts.getValue("Receipts").total)
+        assertEquals(131, halfCounts.getValue("Receipts").unread)
+        assertEquals(UndoReply(false), post("/api/messages/undo", """{"id":"${removal.id}"}""").read(UndoReply.serializer()), "too late to undo")
+
+        release.countDown()
+        eventually("it's all filed") { progress(removal.id).state == "done" }
+        assertEquals(RemovalProgress(removal.id, "done", 131, 131), progress(removal.id))
+        assertEquals(2, groups.get(), "two groups, not 131 moves")
+        val receipts = page("Receipts")
+        assertEquals(136, receipts.total)
+        assertTrue(receipts.messages.any { it.subject == "Your order has shipped" }, "filed though never listed")
+        val after = inbox()
+        assertEquals(5, after.total)
+        assertEquals(setOf("bigorders@shop.example", "orders@shop.example.au", "mom@example.org", "news@tracker.example", "madison@example.org"), after.messages.map { it.fromAddress }.toSet())
+    }
+
+    @Test
+    fun fileSenderCanBeUndoneAndTeachesFilingFromAFew() = server(undoMs = 2_000) {
+        moreFromTheShop(40)
+        val inbox = inbox()
+        val shipped = inbox.messages.first { it.subject == "Your order has shipped" }
+        val removal = fileSender(inbox, shipped.uid, "Receipts").read(Removal.serializer())
+        assertEquals(41, removal.count)
+        assertEquals(RemovalProgress(removal.id, "waiting", 41, 0), progress(removal.id))
+        assertEquals(com.kayloh20.kyliemail.data.mail.SenderFiling.LESSONS, filing().examples, "a lesson from the newest few, not all 41")
+
+        assertEquals(UndoReply(true), post("/api/messages/undo", """{"id":"${removal.id}"}""").read(UndoReply.serializer()))
+        assertEquals("undone", progress(removal.id).state)
+        assertEquals(0, filing().examples, "an undone move isn't a lesson")
+        assertEquals(44, inbox().total)
+        kotlinx.coroutines.delay(2_500)
+        assertEquals(5, page("Receipts").total, "nothing was sent")
+        assertTrue(inbox().messages.any { it.subject == "Your order has shipped" })
+    }
+
+    @Test
+    fun fileSenderLeavesMailAlreadyOnItsWayAndRefusesNonsense() = server(undoMs = 2_000) {
+        moreFromTheShop(3)
+        val inbox = inbox()
+        val shop = inbox.messages.filter { it.fromAddress == "orders@shop.example" }
+        assertEquals(4, shop.size)
+        // One was archived a moment ago and is still waiting out its undo window.
+        remove(inbox, listOf(shop.last().uid), "archive").read(Removal.serializer())
+        assertEquals(3, fileSender(inbox, shop.first().uid, "Receipts").read(Removal.serializer()).count)
+        // And now there's nothing left to file.
+        assertEquals(HttpStatusCode.Conflict, fileSender(inbox, shop.first().uid, "Receipts").status)
+
+        val mom = inbox.messages.first { it.subject == "Dinner Sunday?" }
+        assertEquals(HttpStatusCode.BadRequest, fileSender(inbox, mom.uid, "INBOX").status, "already there")
+        assertEquals(HttpStatusCode.NotFound, fileSender(inbox, mom.uid, "No Such Folder").status)
+        assertEquals(HttpStatusCode.NotFound, fileSender(inbox, 999_999, "Receipts").status)
+        assertEquals(HttpStatusCode.NotFound, get("/api/messages/removal?id=nope").status)
+    }
 }

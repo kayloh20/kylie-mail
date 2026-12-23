@@ -24,6 +24,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.foundation.layout.height
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.ContactMail
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.HideImage
@@ -89,6 +90,8 @@ fun MessageDetailPane(
     files: FileActions,
     onBack: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    /** File Sender: everything from this message's sender in its folder. */
+    onFileSender: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     // A phone shows one pane at a time and arrives here with a Back button; space there is precious.
@@ -144,6 +147,7 @@ fun MessageDetailPane(
             onToggleRead = onToggleRead,
             onToggleFlag = onToggleFlag,
             onMove = onMove,
+            onFileSender = onFileSender.takeIf { !writing.inDrafts },
             onPrint = if (message.bodyLoaded) {
                 { MessagePrinter.print(context, message, remoteImagesAllowed, inlineImages) }
             } else {
@@ -207,10 +211,11 @@ private fun MessageToolbar(
     onToggleRead: () -> Unit,
     onToggleFlag: () -> Unit,
     onMove: () -> Unit,
+    onFileSender: (() -> Unit)?,
     onPrint: (() -> Unit)?,
 ) {
     if (compact) {
-        CompactToolbar(onBack, writing, message, canArchive, onArchive, onDelete, onToggleRead, onToggleFlag, onMove, onPrint)
+        CompactToolbar(onBack, writing, message, canArchive, onArchive, onDelete, onToggleRead, onToggleFlag, onMove, onFileSender, onPrint)
         return
     }
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -225,6 +230,7 @@ private fun MessageToolbar(
         if (canArchive) TooltipIconButton(Icons.Outlined.Archive, "Archive", onArchive)
         TooltipIconButton(Icons.Outlined.Delete, "Delete (Delete key)", onDelete)
         TooltipIconButton(Icons.AutoMirrored.Outlined.DriveFileMove, "Move to… (Ctrl+Shift+M)", onMove)
+        if (onFileSender != null) TooltipIconButton(Icons.Outlined.ContactMail, "File all from this sender…", onFileSender)
         TooltipIconButton(
             if (message.isSeen) Icons.Outlined.MarkEmailUnread else Icons.Outlined.MarkEmailRead,
             if (message.isSeen) "Mark as unread" else "Mark as read",
@@ -253,6 +259,7 @@ private fun CompactToolbar(
     onToggleRead: () -> Unit,
     onToggleFlag: () -> Unit,
     onMove: () -> Unit,
+    onFileSender: (() -> Unit)?,
     onPrint: (() -> Unit)?,
 ) {
     var more by remember { mutableStateOf(false) }
@@ -282,6 +289,13 @@ private fun CompactToolbar(
                         onClick = { more = false; writing.onForward() },
                     )
                     HorizontalDivider()
+                }
+                if (onFileSender != null) {
+                    DropdownMenuItem(
+                        text = { Text("File all from this sender…") },
+                        leadingIcon = { Icon(Icons.Outlined.ContactMail, null) },
+                        onClick = { more = false; onFileSender() },
+                    )
                 }
                 DropdownMenuItem(
                     text = { Text(if (message.isSeen) "Mark as unread" else "Mark as read") },

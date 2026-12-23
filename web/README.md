@@ -81,6 +81,7 @@ Like the app on a big screen:
 | Delete | Right-click, toolbar | <kbd>Delete</kbd> or <kbd>Backspace</kbd> |
 | Archive | Right-click, toolbar | <kbd>E</kbd> |
 | Move to a folder | Right-click, toolbar | <kbd>M</kbd> or <kbd>⌘</kbd>/<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd> |
+| File everything from the sender | Right-click, toolbar | <kbd>Shift</kbd>+<kbd>M</kbd> |
 | Mark read or unread | Right-click, toolbar | <kbd>U</kbd> |
 | Flag | Right-click, toolbar | <kbd>S</kbd> |
 | Undo a delete, archive or move | *Undo* on the notice | <kbd>⌘</kbd>/<kbd>Ctrl</kbd>+<kbd>Z</kbd> |
@@ -95,6 +96,24 @@ Deleting moves to Trash; deleting from Trash deletes for good. As in the app, de
 moves wait 6 seconds before reaching iCloud, so Undo is instant. The wait happens on the server, so
 closing the tab doesn't cancel them, and signing out sends any that are still waiting. Marking
 read or flagged happens right away.
+
+## File Sender
+
+*File all from …* files every email in the open message's folder from that sender into the folder
+you pick, all at once.
+
+- **Including mail that isn't listed.** The server asks iCloud for it (IMAP SEARCH), so the folder
+  doesn't have to be loaded, or even scrolled, first. Only senders and flags are read, never the mail.
+- **Exactly that address.** iCloud's search also matches parts of addresses (`ann@example.com` finds
+  `joann@example.com`), so each match's sender is checked before anything moves.
+- **Like any move.** It leaves the list and the counts at once, and Undo works for 6 seconds, before
+  anything reaches iCloud. Then it goes in groups of 100, one command each, with a progress bar; a
+  message you open gets its turn between groups. If iCloud stops answering partway, what's filed
+  stays filed and the rest shows again where it was.
+- **Safe alongside everything else.** The search is a snapshot, so mail arriving afterwards stays
+  put. Mail already on its way somewhere, such as one you moved a moment ago, is left to that. One
+  File Sender runs at a time.
+- **One lesson, not a thousand.** Smart filing learns from the newest 25 emails it files.
 
 ## Smart filing
 

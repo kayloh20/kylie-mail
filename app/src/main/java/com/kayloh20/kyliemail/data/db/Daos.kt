@@ -76,6 +76,9 @@ interface MessageDao {
     @Query("SELECT id FROM messages WHERE folderId = :folderId AND uid IN (:uids)")
     suspend fun idsForUids(folderId: Long, uids: List<Long>): List<Long>
 
+    @Query("SELECT * FROM messages WHERE folderId = :folderId AND uid IN (:uids)")
+    suspend fun getByUids(folderId: Long, uids: List<Long>): List<MessageEntity>
+
     @Query("SELECT * FROM messages WHERE id = :id")
     fun observe(id: Long): Flow<MessageEntity?>
 
@@ -283,6 +286,9 @@ interface ActionDao {
     @Insert
     suspend fun insert(action: PendingAction): Long
 
+    @Insert
+    suspend fun insertAll(actions: List<PendingAction>): List<Long>
+
     @Query("SELECT * FROM pending_actions WHERE notBefore <= :now ORDER BY id")
     suspend fun ready(now: Long): List<PendingAction>
 
@@ -291,6 +297,17 @@ interface ActionDao {
 
     @Query("SELECT uid FROM pending_actions WHERE folderName = :folderName")
     suspend fun pendingUids(folderName: String): List<Long>
+
+    /** Messages on their way out of a folder: a sync must not bring them back meanwhile. */
+    @Query("SELECT uid FROM pending_actions WHERE folderName = :folderName AND type IN ('MOVE', 'DELETE_PERMANENTLY')")
+    suspend fun leavingUids(folderName: String): List<Long>
+
+    @Query("SELECT COUNT(*) FROM pending_actions WHERE id IN (:ids)")
+    suspend fun countIds(ids: List<Long>): Int
+
+    /** How many of the actions numbered [first] to [last] (queued together) haven't reached iCloud yet. */
+    @Query("SELECT COUNT(*) FROM pending_actions WHERE id BETWEEN :first AND :last")
+    fun observeCountBetween(first: Long, last: Long): Flow<Int>
 
     @Query("DELETE FROM pending_actions WHERE id = :id")
     suspend fun delete(id: Long)
